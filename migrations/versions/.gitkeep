@@ -1,0 +1,2 @@
+# Alembic revision scripts for the internal IDE database belong in this directory.
+# Phase 0 does not create tables.
