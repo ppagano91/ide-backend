@@ -17,6 +17,7 @@ SRC = PROJECT_ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+import ide.modules.registry  # noqa: F401
 from ide.core.config import get_settings
 from ide.core.database import Base
 

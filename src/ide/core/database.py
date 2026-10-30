@@ -20,7 +20,8 @@ _session_factory: sessionmaker[Session] | None = None
 class Base(DeclarativeBase):
     """Declarative base for the internal IDE catalog.
 
-    Business tables are intentionally unregistered in this phase.
+    Import ``ide.modules.registry`` to register the catalog tables. This module
+    does not call ``create_all()``.
     """
 
 

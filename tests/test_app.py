@@ -54,14 +54,29 @@ def test_health_does_not_create_a_database_engine(monkeypatch) -> None:
     assert response.status_code == 200
 
 
-def test_catalog_metadata_has_no_tables() -> None:
-    assert Base.metadata.tables == {}
+def test_catalog_models_register_eight_tables() -> None:
+    from sqlalchemy.orm import configure_mappers
+
+    import ide.modules.registry
+
+    configure_mappers()
+    assert set(Base.metadata.tables) == {
+        "data_source",
+        "data_resource",
+        "data_resource_column",
+        "dataset",
+        "dataset_metadata",
+        "dataset_publication",
+        "geonetwork_instance",
+        "geoserver_instance",
+    }
+    assert ide.modules.registry.Dataset.__tablename__ == "dataset"
 
 
-def test_no_revision_scripts_yet() -> None:
+def test_initial_revision_exists() -> None:
     versions = ROOT / "migrations" / "versions"
-    scripts = list(versions.glob("*.py"))
-    assert scripts == []
+    scripts = sorted(path.name for path in versions.glob("*.py"))
+    assert scripts == ["0001_internal_catalog.py"]
 
 
 def test_module_routers_register_on_the_versioned_api() -> None:

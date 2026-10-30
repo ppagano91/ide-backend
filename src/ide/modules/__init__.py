@@ -1,4 +1,5 @@
 """Feature packages for the modular monolith.
 
-Business routes, services, and persistence models are not registered in phase 0.
+Catalog persistence models are registered by ``ide.modules.registry``.
+This package does not expose HTTP routes.
 """

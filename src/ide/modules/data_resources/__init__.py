@@ -1,1 +1,1 @@
-"""Registered tables and views. Not implemented in phase 0."""
+"""Registered tables and views, plus column customizations."""

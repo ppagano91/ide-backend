@@ -1,1 +1,1 @@
-"""Registered PostgreSQL/PostGIS connections. Not implemented in phase 0."""
+"""Registered PostgreSQL/PostGIS connections."""

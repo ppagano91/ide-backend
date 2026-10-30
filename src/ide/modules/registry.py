@@ -1,0 +1,22 @@
+"""Import internal catalog models so Alembic can populate ``Base.metadata``.
+
+Importing this module does not open a database connection and does not start
+FastAPI.
+"""
+
+from ide.modules.data_resources.models import DataResource, DataResourceColumn
+from ide.modules.data_sources.models import DataSource
+from ide.modules.datasets.models import Dataset
+from ide.modules.geonetwork.models import DatasetMetadata, GeonetworkInstance
+from ide.modules.geoserver.models import DatasetPublication, GeoserverInstance
+
+__all__ = [
+    "DataResource",
+    "DataResourceColumn",
+    "DataSource",
+    "Dataset",
+    "DatasetMetadata",
+    "DatasetPublication",
+    "GeonetworkInstance",
+    "GeoserverInstance",
+]
