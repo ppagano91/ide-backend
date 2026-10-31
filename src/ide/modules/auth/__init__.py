@@ -1,5 +1,5 @@
-"""Authentication feature package.
+"""Authentication and authorization.
 
-Phase 0 does not authenticate callers and does not provide a development login.
-A later phase must add a real identity-provider integration here.
+Token verification and permission checks are available through
+``dependencies``. This package does not issue tokens or store users.
 """

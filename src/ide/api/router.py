@@ -1,12 +1,12 @@
-"""Versioned HTTP API composition.
-
-Feature modules will register their routers here in later phases.
-Phase 0 intentionally registers no business routes.
-"""
+"""Versioned HTTP API composition."""
 
 from fastapi import APIRouter
+
+from ide.modules.auth.router import router as auth_router
 
 
 def build_api_router() -> APIRouter:
     """Return the versioned router with the routes available in this phase."""
-    return APIRouter()
+    router = APIRouter()
+    router.include_router(auth_router)
+    return router

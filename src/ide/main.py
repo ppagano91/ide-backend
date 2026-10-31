@@ -1,8 +1,12 @@
 """FastAPI application factory.
 
 Importing this module builds the ASGI application. It loads settings and does
-not open a PostgreSQL connection.
+not open a PostgreSQL connection or fetch identity-provider keys.
 """
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
@@ -14,10 +18,13 @@ from ide.core.correlation import CorrelationIdMiddleware
 from ide.core.exceptions import register_exception_handlers
 from ide.core.logging import configure_logging
 
+logger = logging.getLogger(__name__)
+
 API_DESCRIPTION = (
     "API de la Infraestructura de Datos Espaciales. "
-    "La versión 0.1 expone la verificación de vida del proceso y la documentación OpenAPI. "
-    "No consulta PostgreSQL, GeoServer ni GeoNetwork."
+    "Expone la verificación de vida del proceso, la documentación OpenAPI "
+    "y la identidad de un access token ya emitido. "
+    "No consulta PostgreSQL, GeoServer ni GeoNetwork, y no emite tokens."
 )
 
 
@@ -25,6 +32,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     """Create a FastAPI application without connecting to external services."""
     resolved = settings if settings is not None else get_settings()
     configure_logging(resolved.log_level)
+    if _oidc_configuration_is_partial(resolved):
+        logger.warning("OIDC configuration is incomplete. Protected routes will reject requests.")
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        yield
+        jwks_client = getattr(application.state, "jwks_client", None)
+        close = getattr(jwks_client, "close", None)
+        if callable(close):
+            close()
 
     application = FastAPI(
         title="IDE API",
@@ -34,14 +51,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         docs_url="/docs",
         redoc_url="/redoc",
         openapi_url="/openapi.json",
+        lifespan=lifespan,
         openapi_tags=[
             {
                 "name": "health",
                 "description": (
                     "Verificación de vida del proceso. "
-                    "No comprueba PostgreSQL, GeoServer ni GeoNetwork."
+                    "No comprueba PostgreSQL, GeoServer, GeoNetwork ni el proveedor de identidad."
                 ),
-            }
+            },
+            {
+                "name": "auth",
+                "description": (
+                    "Identidad derivada de un access token validado. "
+                    "No emite tokens ni acepta contraseñas."
+                ),
+            },
         ],
     )
     application.state.settings = resolved
@@ -60,6 +85,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return HealthResponse(status="ok")
 
     return application
+
+
+def _oidc_configuration_is_partial(settings: Settings) -> bool:
+    present = bool(settings.oidc_base_url or settings.oidc_realm or settings.oidc_audiences)
+    return present and not settings.authentication_configured
 
 
 app = create_app()

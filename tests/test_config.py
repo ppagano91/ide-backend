@@ -67,3 +67,31 @@ def test_redacts_passwords_tokens_and_database_urls() -> None:
     assert "password=***" in redacted
     assert "postgresql+psycopg://user:***@127.0.0.1:5432/ide" in redacted
     assert redact_sensitive_text("Bearer abc.def") == "Bearer ***"
+
+
+def test_oidc_url_rejects_credentials_and_symmetric_algorithms() -> None:
+    with pytest.raises(ValidationError) as caught:
+        _settings(oidc_base_url="https://user:super-secret-value@idp.example/auth")
+    assert "super-secret-value" not in str(caught.value)
+    with pytest.raises(ValidationError):
+        _settings(oidc_allowed_algorithms="none")
+    with pytest.raises(ValidationError):
+        _settings(oidc_allowed_algorithms="HS256")
+
+
+def test_permission_map_rejects_unknown_permissions() -> None:
+    with pytest.raises(ValidationError):
+        _settings(auth_permission_roles={"admin": ["realm-admin"]})
+
+
+def test_authentication_is_unconfigured_until_issuer_and_audience_exist() -> None:
+    settings = _settings(oidc_base_url="https://idp.example", oidc_realm="ide")
+    assert settings.authentication_configured is False
+    configured = _settings(
+        oidc_base_url="https://idp.example",
+        oidc_realm="ide",
+        oidc_audiences="ide-api",
+    )
+    assert configured.authentication_configured is True
+    assert configured.oidc_issuer == "https://idp.example/realms/ide"
+    assert configured.auth_permission_roles == {}

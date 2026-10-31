@@ -1,14 +1,24 @@
 """Application settings loaded from the environment."""
 
+import json
+import re
 from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import SecretStr, field_serializer, field_validator
+from pydantic import Field, SecretStr, field_serializer, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from ide.core.security import ALLOWED_JWT_ALGORITHMS
+from ide.modules.auth.identity import Permission
 
 EnvironmentName = Literal["local", "test", "staging", "production"]
 LogLevelName = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+_REALM_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_AUDIENCE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:~/-]{0,255}$")
+_CLAIM_PATH = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)*$")
+_ROLE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_KNOWN_PERMISSIONS = frozenset(permission.value for permission in Permission)
 
 
 class Settings(BaseSettings):
@@ -32,6 +42,15 @@ class Settings(BaseSettings):
     api_v1_prefix: str = "/api/v1"
     geoserver_base_url: str | None = None
     geonetwork_base_url: str | None = None
+    oidc_base_url: str | None = None
+    oidc_realm: str | None = None
+    oidc_audiences: tuple[str, ...] = ()
+    oidc_http_timeout_seconds: float = Field(default=5.0, ge=0.5, le=30)
+    oidc_jwks_cache_seconds: int = Field(default=300, ge=30, le=86_400)
+    oidc_clock_skew_seconds: int = Field(default=30, ge=0, le=120)
+    oidc_allowed_algorithms: tuple[str, ...] = ("RS256",)
+    oidc_roles_claim: str = "realm_access.roles"
+    auth_permission_roles: dict[str, tuple[str, ...]] = Field(default_factory=dict)
 
     @field_validator("database_url", mode="before")
     @classmethod
@@ -65,6 +84,85 @@ class Settings(BaseSettings):
             raise ValueError("URL must not include credentials.")
         return normalized
 
+    @field_validator("oidc_base_url", mode="before")
+    @classmethod
+    def oidc_base_url_is_absolute(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("OIDC base URL must be a string.")
+        normalized = value.strip()
+        if normalized == "":
+            return None
+        parsed = urlsplit(normalized)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("OIDC base URL must be an absolute http or https URL.")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("OIDC base URL must not include credentials, a query, or a fragment.")
+        return normalized.rstrip("/")
+
+    @field_validator("oidc_realm", mode="before")
+    @classmethod
+    def oidc_realm_name(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("OIDC realm must be a string.")
+        normalized = value.strip()
+        if normalized == "":
+            return None
+        if _REALM_NAME.fullmatch(normalized) is None:
+            raise ValueError("OIDC realm contains unsupported characters.")
+        return normalized
+
+    @field_validator("oidc_audiences", mode="before")
+    @classmethod
+    def oidc_audience_list(cls, value: object) -> tuple[str, ...]:
+        audiences = _string_items(value)
+        if any(_AUDIENCE.fullmatch(audience) is None for audience in audiences):
+            raise ValueError("OIDC audience contains unsupported characters.")
+        return audiences
+
+    @field_validator("oidc_allowed_algorithms", mode="before")
+    @classmethod
+    def jwt_algorithms_are_asymmetric(cls, value: object) -> tuple[str, ...]:
+        algorithms = tuple(item.upper() for item in _string_items(value))
+        if not algorithms or any(item not in ALLOWED_JWT_ALGORITHMS for item in algorithms):
+            raise ValueError("JWT algorithms must be an explicit asymmetric allow-list.")
+        return algorithms
+
+    @field_validator("oidc_roles_claim")
+    @classmethod
+    def roles_claim_path(cls, value: str) -> str:
+        if _CLAIM_PATH.fullmatch(value) is None:
+            raise ValueError("OIDC roles claim must be a dotted claim path.")
+        return value
+
+    @field_validator("auth_permission_roles", mode="before")
+    @classmethod
+    def permission_role_map(cls, value: object) -> dict[str, tuple[str, ...]]:
+        if value is None or value == "":
+            return {}
+        parsed = value
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except json.JSONDecodeError as exc:
+                raise ValueError("Permission roles must be a JSON object.") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("Permission roles must be a JSON object.")
+        mapped: dict[str, tuple[str, ...]] = {}
+        for permission, roles in parsed.items():
+            if not isinstance(permission, str) or permission not in _KNOWN_PERMISSIONS:
+                raise ValueError("Permission roles contain an unknown permission.")
+            if not isinstance(roles, list | tuple):
+                raise ValueError("Each permission must map to a list of role names.")
+            cleaned = tuple(str(role).strip() for role in roles if str(role).strip())
+            if any(_ROLE_NAME.fullmatch(role) is None for role in cleaned):
+                raise ValueError("A configured role name contains unsupported characters.")
+            mapped[permission] = cleaned
+        return mapped
+
     @field_validator("api_v1_prefix")
     @classmethod
     def api_prefix_is_absolute(cls, value: str) -> str:
@@ -76,9 +174,38 @@ class Settings(BaseSettings):
         trimmed = normalized.rstrip("/")
         return trimmed or "/"
 
+    @property
+    def authentication_configured(self) -> bool:
+        """Return whether protected routes can validate access tokens."""
+        return bool(self.oidc_base_url and self.oidc_realm and self.oidc_audiences)
+
+    @property
+    def oidc_issuer(self) -> str:
+        """Return the expected token issuer for the configured realm."""
+        if self.oidc_base_url is None or self.oidc_realm is None:
+            raise ValueError("OIDC issuer is not configured.")
+        return f"{self.oidc_base_url}/realms/{self.oidc_realm}"
+
+    @property
+    def oidc_jwks_url(self) -> str:
+        """Return the Keycloak certificate endpoint derived from the issuer."""
+        return f"{self.oidc_issuer}/protocol/openid-connect/certs"
+
     @field_serializer("database_url")
     def serialize_database_url(self, _value: SecretStr) -> str:
         return "***"
+
+
+def _string_items(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        items = value.split(",")
+    elif isinstance(value, list | tuple):
+        items = [str(item) for item in value]
+    else:
+        raise ValueError("Expected a comma-separated string.")
+    return tuple(item.strip() for item in items if item.strip())
 
 
 @lru_cache(maxsize=1)
