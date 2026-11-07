@@ -11,8 +11,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ide.core.security import ALLOWED_JWT_ALGORITHMS
 from ide.modules.auth.identity import Permission
+from ide.modules.data_sources.destinations import parse_allowed_targets
 
 EnvironmentName = Literal["local", "test", "staging", "production"]
+DataSourceSslMode = Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
 LogLevelName = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 _REALM_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _AUDIENCE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:~/-]{0,255}$")
@@ -51,6 +53,9 @@ class Settings(BaseSettings):
     oidc_allowed_algorithms: tuple[str, ...] = ("RS256",)
     oidc_roles_claim: str = "realm_access.roles"
     auth_permission_roles: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    data_source_allowed_targets: tuple[str, ...] = ()
+    data_source_connect_timeout_seconds: int = Field(default=5, ge=1, le=30)
+    data_source_sslmode: DataSourceSslMode = "require"
 
     @field_validator("database_url", mode="before")
     @classmethod
@@ -162,6 +167,19 @@ class Settings(BaseSettings):
                 raise ValueError("A configured role name contains unsupported characters.")
             mapped[permission] = cleaned
         return mapped
+
+    @field_validator("data_source_allowed_targets", mode="before")
+    @classmethod
+    def allowed_data_source_targets(cls, value: object) -> tuple[str, ...]:
+        entries = _string_items(value)
+        try:
+            parsed = parse_allowed_targets(entries)
+        except ValueError as exc:
+            raise ValueError("IDE_DATA_SOURCE_ALLOWED_TARGETS has an invalid target.") from exc
+        return tuple(
+            f"{address}:{port}" if ":" not in address else f"[{address}]:{port}"
+            for address, port in sorted(parsed)
+        )
 
     @field_validator("api_v1_prefix")
     @classmethod

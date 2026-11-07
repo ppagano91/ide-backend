@@ -123,7 +123,7 @@ def client(endpoint: JwksEndpoint) -> Iterator[tuple[TestClient, JwksClient, Jwk
     application.state.jwks_client = jwks
     manage_data_sources = require_permission(Permission.DATA_SOURCES_MANAGE)
 
-    @application.get("/api/v1/data-sources/manage-check")
+    @application.get("/api/v1/permission-checks/data-sources")
     def manage_check(
         user: Annotated[AuthenticatedUser, Depends(manage_data_sources)],
     ) -> dict[str, str]:
@@ -241,7 +241,7 @@ def test_authenticated_user_without_a_mapped_role_is_forbidden(client) -> None:
     token = _token(_claims(realm_access={"roles": ["admin", "realm-admin"]}))
     identity = test_client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
     denied = test_client.get(
-        "/api/v1/data-sources/manage-check",
+        "/api/v1/permission-checks/data-sources",
         headers={"Authorization": f"Bearer {token}"},
     )
     assert identity.status_code == 200
@@ -259,7 +259,7 @@ def test_roles_outside_the_configured_claim_do_not_grant_access(client) -> None:
         )
     )
     response = test_client.get(
-        "/api/v1/data-sources/manage-check",
+        "/api/v1/permission-checks/data-sources",
         headers={"Authorization": f"Bearer {token}"},
     )
     assert response.status_code == 403
@@ -268,7 +268,7 @@ def test_roles_outside_the_configured_claim_do_not_grant_access(client) -> None:
 def test_explicit_role_authorizes_the_permission(client) -> None:
     test_client, _jwks, _endpoint = client
     response = test_client.get(
-        "/api/v1/data-sources/manage-check",
+        "/api/v1/permission-checks/data-sources",
         headers={"Authorization": f"Bearer {_token()}"},
     )
     assert response.status_code == 200
@@ -280,7 +280,7 @@ def test_missing_role_claim_grants_no_permission(client) -> None:
     claims = _claims()
     del claims["realm_access"]
     response = test_client.get(
-        "/api/v1/data-sources/manage-check",
+        "/api/v1/permission-checks/data-sources",
         headers={"Authorization": f"Bearer {_token(claims)}"},
     )
     assert response.status_code == 403

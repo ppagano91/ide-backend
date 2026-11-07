@@ -23,8 +23,8 @@ logger = logging.getLogger(__name__)
 API_DESCRIPTION = (
     "API de la Infraestructura de Datos Espaciales. "
     "Expone la verificación de vida del proceso, la documentación OpenAPI "
-    "y la identidad de un access token ya emitido. "
-    "No consulta PostgreSQL, GeoServer ni GeoNetwork, y no emite tokens."
+    "y la administración de conexiones externas registradas. "
+    "No emite tokens ni modifica bases geográficas externas."
 )
 
 
@@ -58,6 +58,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "description": (
                     "Verificación de vida del proceso. "
                     "No comprueba PostgreSQL, GeoServer, GeoNetwork ni el proveedor de identidad."
+                ),
+            },
+            {
+                "name": "data-sources",
+                "description": (
+                    "Conexiones PostgreSQL/PostGIS registradas en el catálogo interno. "
+                    "Requiere el permiso data_sources:manage."
                 ),
             },
             {

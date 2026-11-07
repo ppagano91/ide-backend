@@ -1,0 +1,469 @@
+"""Data source administration tests. They do not open an external database."""
+
+from collections.abc import Iterator
+from datetime import UTC, datetime
+
+import httpx
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
+
+from ide.main import create_app
+from ide.modules.auth.jwks import JwksClient
+from ide.modules.data_sources.connectivity import (
+    ConnectivityFailed,
+    ConnectivityReport,
+    PostgresConnectivity,
+)
+from ide.modules.data_sources.destinations import DestinationNotAllowed, DestinationPolicy
+from ide.modules.data_sources.models import DataSource
+from ide.modules.data_sources.router import get_data_source_service
+from ide.modules.data_sources.secrets import CredentialUnavailable
+from ide.modules.data_sources.service import DataSourceService, InternalCatalog
+from test_auth import JWK_A, _claims, _settings, _token
+
+ALLOWED = "203.0.113.10:5432,203.0.113.11:5432,127.0.0.1:5432"
+SECRET = "super-secret-value"
+
+
+class MemoryRepository:
+    def __init__(self) -> None:
+        self.rows: dict[int, DataSource] = {}
+        self.resource_counts: dict[int, int] = {}
+        self._next = 1
+
+    def list_sources(self, *, limit: int, offset: int) -> tuple[list[DataSource], int]:
+        ordered = [self.rows[key] for key in sorted(self.rows)]
+        return ordered[offset : offset + limit], len(ordered)
+
+    def get(self, source_id: int) -> DataSource | None:
+        return self.rows.get(source_id)
+
+    def add(self, source: DataSource) -> DataSource:
+        if any(row.name == source.name for row in self.rows.values()):
+            raise IntegrityError("insert", {}, Exception("duplicate"))
+        now = datetime.now(UTC)
+        source.id = self._next
+        source.created_at = now
+        source.updated_at = now
+        self.rows[source.id] = source
+        self._next += 1
+        return source
+
+    def save(self, source: DataSource) -> DataSource:
+        if any(row.id != source.id and row.name == source.name for row in self.rows.values()):
+            raise IntegrityError("update", {}, Exception("duplicate"))
+        source.updated_at = datetime.now(UTC)
+        self.rows[source.id] = source
+        return source
+
+    def delete(self, source: DataSource) -> None:
+        self.rows.pop(source.id, None)
+
+    def count_resources(self, source_id: int) -> int:
+        return self.resource_counts.get(source_id, 0)
+
+
+class FakeSecrets:
+    def resolve(self, reference: str | None) -> str:
+        if reference == "env:POSTGIS_PASSWORD":
+            return SECRET
+        raise CredentialUnavailable
+
+
+class FakeProbe:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+        self.fail = False
+        self.fail_hosts: set[str] = set()
+
+    def check(self, **kwargs: object) -> ConnectivityReport:
+        self.calls.append(kwargs)
+        if self.fail or kwargs.get("host") in self.fail_hosts:
+            raise ConnectivityFailed
+        return ConnectivityReport(server_version="16.4", postgis_available=True)
+
+
+class JwksEndpoint:
+    def transport(self) -> httpx.MockTransport:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"keys": [JWK_A]})
+
+        return httpx.MockTransport(handler)
+
+
+def _body(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "name": "cadastre",
+        "host": "203.0.113.10",
+        "port": 5432,
+        "database_name": "geo",
+        "username": "reader",
+        "credential_reference": "env:POSTGIS_PASSWORD",
+    }
+    payload.update(overrides)
+    return payload
+
+
+@pytest.fixture
+def api() -> Iterator[tuple[TestClient, MemoryRepository, FakeProbe]]:
+    settings = _settings(data_source_allowed_targets=ALLOWED)
+    application = create_app(settings)
+    repository = MemoryRepository()
+    probe = FakeProbe()
+    application.state.jwks_client = JwksClient(
+        "https://idp.example/realms/ide/protocol/openid-connect/certs",
+        timeout_seconds=1,
+        cache_seconds=300,
+        transport=JwksEndpoint().transport(),
+    )
+    service = DataSourceService(
+        repository,  # type: ignore[arg-type]
+        DestinationPolicy.from_entries(settings.data_source_allowed_targets),
+        FakeSecrets(),  # type: ignore[arg-type]
+        probe,  # type: ignore[arg-type]
+        InternalCatalog.from_url(settings.database_url.get_secret_value()),
+    )
+    application.dependency_overrides[get_data_source_service] = lambda: service
+    with TestClient(application) as test_client:
+        yield test_client, repository, probe
+
+
+def _auth(roles: list[str] | None = None) -> dict[str, str]:
+    claims = _claims() if roles is None else _claims(realm_access={"roles": roles})
+    return {"Authorization": f"Bearer {_token(claims)}"}
+
+
+def test_registration_requires_authentication(api) -> None:
+    test_client, _repository, probe = api
+    response = test_client.post("/api/v1/data-sources", json=_body())
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthenticated"
+    assert probe.calls == []
+
+
+def test_authenticated_user_without_permission_is_forbidden(api) -> None:
+    test_client, _repository, _probe = api
+    response = test_client.post(
+        "/api/v1/data-sources",
+        json=_body(),
+        headers=_auth([]),
+    )
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "forbidden"
+
+
+def test_register_lists_gets_updates_and_deletes(api) -> None:
+    test_client, _repository, probe = api
+    headers = _auth()
+    created = test_client.post("/api/v1/data-sources", json=_body(), headers=headers)
+    assert created.status_code == 201
+    body = created.json()
+    assert body["is_active"] is False
+    assert body["host"] == "203.0.113.10"
+    assert body["credential_reference"] == "env:POSTGIS_PASSWORD"
+    assert SECRET not in created.text
+    assert probe.calls == []
+    source_id = body["id"]
+
+    second = test_client.post(
+        "/api/v1/data-sources",
+        json=_body(name="blocks", host="203.0.113.11"),
+        headers=headers,
+    )
+    assert second.status_code == 201
+    page = test_client.get("/api/v1/data-sources?limit=1&offset=1", headers=headers)
+    assert page.status_code == 200
+    assert page.json()["total"] == 2
+    assert [item["name"] for item in page.json()["items"]] == ["blocks"]
+
+    detail = test_client.get(f"/api/v1/data-sources/{source_id}", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["name"] == "cadastre"
+
+    renamed = test_client.patch(
+        f"/api/v1/data-sources/{source_id}",
+        json={"name": "cadastre-core"},
+        headers=headers,
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "cadastre-core"
+    assert renamed.json()["is_active"] is False
+
+    missing = test_client.get("/api/v1/data-sources/99", headers=headers)
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "not_found"
+
+    deleted = test_client.delete(f"/api/v1/data-sources/{source_id}", headers=headers)
+    assert deleted.status_code == 204
+    assert deleted.content == b""
+    assert test_client.get(f"/api/v1/data-sources/{source_id}", headers=headers).status_code == 404
+
+
+def test_duplicate_name_is_rejected(api) -> None:
+    test_client, _repository, _probe = api
+    headers = _auth()
+    assert (
+        test_client.post("/api/v1/data-sources", json=_body(), headers=headers).status_code == 201
+    )
+    duplicate = test_client.post(
+        "/api/v1/data-sources",
+        json=_body(host="203.0.113.11"),
+        headers=headers,
+    )
+    assert duplicate.status_code == 409
+    assert duplicate.json()["error"]["code"] == "name_conflict"
+
+
+def test_rejects_unauthorized_and_internal_destinations(api) -> None:
+    test_client, _repository, probe = api
+    headers = _auth()
+    hostname = test_client.post(
+        "/api/v1/data-sources",
+        json=_body(host="db.internal.example"),
+        headers=headers,
+    )
+    metadata = test_client.post(
+        "/api/v1/data-sources",
+        json=_body(host="169.254.169.254"),
+        headers=headers,
+    )
+    internal = test_client.post(
+        "/api/v1/data-sources",
+        json=_body(host="127.0.0.1", database_name="ide_test"),
+        headers=headers,
+    )
+    other_database = test_client.post(
+        "/api/v1/data-sources",
+        json=_body(name="local-other", host="127.0.0.1", database_name="geo"),
+        headers=headers,
+    )
+    assert hostname.status_code == 422
+    assert hostname.json()["error"]["code"] == "destination_not_allowed"
+    assert metadata.json()["error"]["code"] == "destination_not_allowed"
+    assert internal.json()["error"]["code"] == "internal_catalog_forbidden"
+    assert other_database.status_code == 201
+    assert probe.calls == []
+
+
+def test_password_is_not_an_input_or_output(api) -> None:
+    test_client, _repository, _probe = api
+    response = test_client.post(
+        "/api/v1/data-sources",
+        json=_body(password=SECRET),
+        headers=_auth(),
+    )
+    assert response.status_code == 422
+    assert SECRET not in response.text
+
+
+def test_verify_and_activation_are_explicit(api) -> None:
+    test_client, _repository, probe = api
+    headers = _auth()
+    source_id = test_client.post("/api/v1/data-sources", json=_body(), headers=headers).json()["id"]
+    verified = test_client.post(f"/api/v1/data-sources/{source_id}/verify", headers=headers)
+    assert verified.status_code == 200
+    assert verified.json()["reachable"] is True
+    assert verified.json()["postgis_available"] is True
+    assert SECRET not in verified.text
+    assert (
+        test_client.get(f"/api/v1/data-sources/{source_id}", headers=headers).json()["is_active"]
+        is False
+    )
+
+    enabled = test_client.patch(
+        f"/api/v1/data-sources/{source_id}/status",
+        json={"is_active": True},
+        headers=headers,
+    )
+    assert enabled.status_code == 200
+    assert enabled.json()["is_active"] is True
+    assert len(probe.calls) == 2
+    assert probe.calls[0]["host"] == "203.0.113.10"
+    assert probe.calls[0]["password"] == SECRET
+
+    probe.fail = True
+    failed = test_client.post(f"/api/v1/data-sources/{source_id}/verify", headers=headers)
+    assert failed.status_code == 422
+    assert failed.json()["error"]["code"] == "connectivity_failed"
+    assert (
+        test_client.get(f"/api/v1/data-sources/{source_id}", headers=headers).json()["is_active"]
+        is True
+    )
+
+    moved = test_client.patch(
+        f"/api/v1/data-sources/{source_id}",
+        json={"host": "203.0.113.11"},
+        headers=headers,
+    )
+    assert moved.status_code == 200
+    assert moved.json()["is_active"] is False
+    assert moved.json()["host"] == "203.0.113.11"
+
+    calls_before_disable = len(probe.calls)
+    disabled = test_client.patch(
+        f"/api/v1/data-sources/{source_id}/status",
+        json={"is_active": False},
+        headers=headers,
+    )
+    assert disabled.status_code == 200
+    assert disabled.json()["is_active"] is False
+    assert len(probe.calls) == calls_before_disable
+
+
+def test_enable_without_a_resolvable_credential_is_rejected(api) -> None:
+    test_client, _repository, probe = api
+    headers = _auth()
+    created = test_client.post(
+        "/api/v1/data-sources",
+        json=_body(credential_reference=None),
+        headers=headers,
+    )
+    assert created.status_code == 201
+    source_id = created.json()["id"]
+    response = test_client.patch(
+        f"/api/v1/data-sources/{source_id}/status",
+        json={"is_active": True},
+        headers=headers,
+    )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "credential_unavailable"
+    assert probe.calls == []
+
+
+def test_source_with_resources_cannot_be_deleted(api) -> None:
+    test_client, repository, _probe = api
+    headers = _auth()
+    source_id = test_client.post("/api/v1/data-sources", json=_body(), headers=headers).json()["id"]
+    repository.resource_counts[source_id] = 1
+    response = test_client.delete(f"/api/v1/data-sources/{source_id}", headers=headers)
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "source_in_use"
+    assert test_client.get(f"/api/v1/data-sources/{source_id}", headers=headers).status_code == 200
+
+
+def test_malformed_reference_is_rejected(api) -> None:
+    test_client, _repository, _probe = api
+    response = test_client.post(
+        "/api/v1/data-sources",
+        json=_body(credential_reference=SECRET),
+        headers=_auth(),
+    )
+    assert response.status_code == 422
+    assert SECRET not in response.text
+
+
+def test_one_failed_check_leaves_the_other_source_unchanged(api) -> None:
+    test_client, _repository, probe = api
+    headers = _auth()
+    first = test_client.post("/api/v1/data-sources", json=_body(), headers=headers).json()["id"]
+    second = test_client.post(
+        "/api/v1/data-sources",
+        json=_body(name="blocks", host="203.0.113.11"),
+        headers=headers,
+    ).json()["id"]
+    probe.fail_hosts.add("203.0.113.10")
+    failed = test_client.post(f"/api/v1/data-sources/{first}/verify", headers=headers)
+    reached = test_client.post(f"/api/v1/data-sources/{second}/verify", headers=headers)
+    assert failed.status_code == 422
+    assert failed.json()["error"]["code"] == "connectivity_failed"
+    assert reached.status_code == 200
+    page = test_client.get("/api/v1/data-sources", headers=headers)
+    assert page.json()["total"] == 2
+    assert {item["is_active"] for item in page.json()["items"]} == {False}
+
+
+def test_failed_enable_does_not_activate_the_source(api) -> None:
+    test_client, _repository, probe = api
+    headers = _auth()
+    probe.fail = True
+    source_id = test_client.post("/api/v1/data-sources", json=_body(), headers=headers).json()["id"]
+    response = test_client.patch(
+        f"/api/v1/data-sources/{source_id}/status",
+        json={"is_active": True},
+        headers=headers,
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "connectivity_failed"
+    assert (
+        test_client.get(f"/api/v1/data-sources/{source_id}", headers=headers).json()["is_active"]
+        is False
+    )
+
+
+def test_policy_accepts_only_canonical_listed_addresses() -> None:
+    policy = DestinationPolicy.from_entries(("203.0.113.10:5432", "[2001:db8::10]:5432"))
+    assert policy.authorize("203.0.113.10", 5432) == "203.0.113.10"
+    assert policy.authorize("2001:0db8:0000::10", 5432) == "2001:db8::10"
+    with pytest.raises(DestinationNotAllowed):
+        policy.authorize("db.example", 5432)
+    with pytest.raises(DestinationNotAllowed):
+        policy.authorize("203.0.113.10", 5433)
+    with pytest.raises(DestinationNotAllowed):
+        policy.authorize("::ffff:203.0.113.99", 5432)
+    with pytest.raises(DestinationNotAllowed):
+        DestinationPolicy.from_entries(()).authorize("203.0.113.10", 5432)
+
+
+def test_connectivity_probe_is_read_only_and_does_not_log_the_password(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Connection:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+            self.closed = False
+
+        def execute(self, query: str) -> "Connection":
+            self.queries.append(query)
+            self._current = query
+            return self
+
+        def fetchone(self) -> tuple[object, ...]:
+            if "server_version" in self._current:
+                return ("16.4",)
+            return (True,)
+
+        def close(self) -> None:
+            self.closed = True
+
+    connection = Connection()
+    seen: dict[str, object] = {}
+
+    def connect(**kwargs: object) -> Connection:
+        seen.update(kwargs)
+        return connection
+
+    monkeypatch.setattr("ide.modules.data_sources.connectivity.psycopg.connect", connect)
+    report = PostgresConnectivity(timeout_seconds=2, sslmode="require").check(
+        host="203.0.113.10",
+        port=5432,
+        database_name="geo",
+        username="reader",
+        password=SECRET,
+    )
+    assert report.server_version == "16.4"
+    assert report.postgis_available is True
+    assert connection.closed is True
+    assert seen["hostaddr"] == "203.0.113.10"
+    assert seen["sslmode"] == "require"
+    assert "default_transaction_read_only=on" in str(seen["options"])
+    assert all(query.startswith("SELECT") for query in connection.queries)
+    assert SECRET not in caplog.text
+
+    def fail(**_kwargs: object) -> None:
+        raise psycopg.OperationalError("SENTINEL-DB-FAILURE")
+
+    monkeypatch.setattr("ide.modules.data_sources.connectivity.psycopg.connect", fail)
+    with caplog.at_level("WARNING"), pytest.raises(ConnectivityFailed):
+        PostgresConnectivity(timeout_seconds=2, sslmode="require").check(
+            host="203.0.113.10",
+            port=5432,
+            database_name="geo",
+            username="reader",
+            password=SECRET,
+        )
+    assert "SENTINEL-DB-FAILURE" not in caplog.text
+    assert SECRET not in caplog.text
+    assert "OperationalError" in caplog.text
