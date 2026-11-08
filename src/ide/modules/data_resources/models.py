@@ -23,7 +23,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from ide.core.database import Base
+from ide.core.database import CATALOG_SCHEMA, Base, in_catalog
 from ide.core.timestamps import TimestampMixin
 from ide.modules.states import ObjectType, ValidationStatus, sql_in
 
@@ -43,7 +43,7 @@ class DataResource(TimestampMixin, Base):
     """
 
     __tablename__ = "data_resource"
-    __table_args__ = (
+    __table_args__ = in_catalog(
         UniqueConstraint(
             "source_id",
             "schema_name",
@@ -63,7 +63,11 @@ class DataResource(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     source_id: Mapped[int] = mapped_column(
-        ForeignKey("data_source.id", name="fk_data_resource_source_id", ondelete="RESTRICT"),
+        ForeignKey(
+            f"{CATALOG_SCHEMA}.data_source.id",
+            name="fk_data_resource_source_id",
+            ondelete="RESTRICT",
+        ),
         nullable=False,
     )
     schema_name: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -99,7 +103,7 @@ class DataResourceColumn(TimestampMixin, Base):
     """
 
     __tablename__ = "data_resource_column"
-    __table_args__ = (
+    __table_args__ = in_catalog(
         UniqueConstraint("resource_id", "column_name", name="uq_data_resource_column_name"),
         CheckConstraint(
             "display_order IS NULL OR display_order > 0",
@@ -120,7 +124,7 @@ class DataResourceColumn(TimestampMixin, Base):
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     resource_id: Mapped[int] = mapped_column(
         ForeignKey(
-            "data_resource.id",
+            f"{CATALOG_SCHEMA}.data_resource.id",
             name="fk_data_resource_column_resource_id",
             ondelete="RESTRICT",
         ),

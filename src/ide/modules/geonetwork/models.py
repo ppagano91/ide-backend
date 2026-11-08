@@ -21,7 +21,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from ide.core.database import Base
+from ide.core.database import CATALOG_SCHEMA, Base, in_catalog
 from ide.core.timestamps import TimestampMixin
 from ide.modules.states import AvailabilityStatus, ValidationStatus, sql_in
 
@@ -37,7 +37,7 @@ class GeonetworkInstance(TimestampMixin, Base):
     """
 
     __tablename__ = "geonetwork_instance"
-    __table_args__ = (
+    __table_args__ = in_catalog(
         UniqueConstraint("name", name="uq_geonetwork_instance_name"),
         UniqueConstraint("base_url", name="uq_geonetwork_instance_base_url"),
         CheckConstraint(
@@ -79,7 +79,7 @@ class DatasetMetadata(TimestampMixin, Base):
     """
 
     __tablename__ = "dataset_metadata"
-    __table_args__ = (
+    __table_args__ = in_catalog(
         UniqueConstraint(
             "geonetwork_id",
             "record_uuid",
@@ -100,12 +100,16 @@ class DatasetMetadata(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     dataset_id: Mapped[int] = mapped_column(
-        ForeignKey("dataset.id", name="fk_dataset_metadata_dataset_id", ondelete="RESTRICT"),
+        ForeignKey(
+            f"{CATALOG_SCHEMA}.dataset.id",
+            name="fk_dataset_metadata_dataset_id",
+            ondelete="RESTRICT",
+        ),
         nullable=False,
     )
     geonetwork_id: Mapped[int] = mapped_column(
         ForeignKey(
-            "geonetwork_instance.id",
+            f"{CATALOG_SCHEMA}.geonetwork_instance.id",
             name="fk_dataset_metadata_geonetwork_id",
             ondelete="RESTRICT",
         ),

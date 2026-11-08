@@ -15,6 +15,12 @@ def test_openapi_document_is_generated(client) -> None:
         "/api/v1/data-sources/{source_id}",
         "/api/v1/data-sources/{source_id}/status",
         "/api/v1/data-sources/{source_id}/verify",
+        "/api/v1/data-sources/{source_id}/schemas",
+        "/api/v1/data-sources/{source_id}/resources",
+        "/api/v1/data-sources/{source_id}/resources/{schema_name}/{object_name}",
+        "/api/v1/data-resources",
+        "/api/v1/data-resources/{resource_id}",
+        "/api/v1/data-resources/{resource_id}/verify",
     }
     health = document["paths"]["/health"]["get"]
     identity = document["paths"]["/api/v1/auth/me"]["get"]
@@ -27,9 +33,23 @@ def test_openapi_document_is_generated(client) -> None:
     assert document["paths"]["/api/v1/data-sources"]["get"]["security"]
     assert document["paths"]["/api/v1/data-sources/{source_id}/verify"]["post"]["security"]
     assert document["paths"]["/api/v1/data-sources/{source_id}/status"]["patch"]["security"]
+    discovery_paths = (
+        "/api/v1/data-sources/{source_id}/schemas",
+        "/api/v1/data-sources/{source_id}/resources",
+        "/api/v1/data-sources/{source_id}/resources/{schema_name}/{object_name}",
+    )
+    for path in discovery_paths:
+        assert document["paths"][path]["get"]["security"]
+    assert document["paths"]["/api/v1/data-resources"]["get"]["security"]
+    assert document["paths"]["/api/v1/data-resources"]["post"]["security"]
+    assert document["paths"]["/api/v1/data-resources/{resource_id}"]["get"]["security"]
+    assert document["paths"]["/api/v1/data-resources/{resource_id}/verify"]["post"]["security"]
     create_schema = document["components"]["schemas"]["DataSourceCreate"]["properties"]
     assert "password" not in create_schema
     assert "credential_reference" in create_schema
+    resource_schema = document["components"]["schemas"]["DataResourceCreate"]["properties"]
+    assert set(resource_schema) == {"source_id", "schema_name", "object_name"}
+    assert "password" not in resource_schema
     schemes = document["components"]["securitySchemes"].values()
     assert any(scheme.get("scheme") == "bearer" for scheme in schemes)
     assert "database_url" not in response.text

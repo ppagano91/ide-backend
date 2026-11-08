@@ -1,0 +1,70 @@
+"""Persistence for registered external tables and views."""
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from ide.modules.registry import DataResource, DataSource
+
+
+class DataResourceRepository:
+    """Store registered resources in the internal IDE catalog."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def list_resources(
+        self,
+        *,
+        source_id: int | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[DataResource], int]:
+        statement = select(DataResource)
+        counted = select(func.count()).select_from(DataResource)
+        if source_id is not None:
+            statement = statement.where(DataResource.source_id == source_id)
+            counted = counted.where(DataResource.source_id == source_id)
+        total = self._session.scalar(counted)
+        rows = self._session.scalars(
+            statement.order_by(DataResource.id).limit(limit).offset(offset)
+        ).all()
+        return list(rows), int(total or 0)
+
+    def get(self, resource_id: int) -> DataResource | None:
+        return self._session.get(DataResource, resource_id)
+
+    def find_identity(
+        self,
+        source_id: int,
+        schema_name: str,
+        object_name: str,
+    ) -> DataResource | None:
+        return self._session.scalar(
+            select(DataResource).where(
+                DataResource.source_id == source_id,
+                DataResource.schema_name == schema_name,
+                DataResource.object_name == object_name,
+            )
+        )
+
+    def get_source(self, source_id: int) -> DataSource | None:
+        return self._session.get(DataSource, source_id)
+
+    def add(self, resource: DataResource) -> DataResource:
+        self._session.add(resource)
+        self._commit()
+        self._session.refresh(resource)
+        return resource
+
+    def save(self, resource: DataResource) -> DataResource:
+        self._commit()
+        self._session.refresh(resource)
+        return resource
+
+    def _commit(self) -> None:
+        try:
+            self._session.commit()
+        except IntegrityError:
+            self._session.rollback()
+            raise

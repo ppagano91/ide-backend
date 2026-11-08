@@ -2,7 +2,8 @@
 
 The default test run skips this module. Set IDE_CATALOG_TEST_USE_APP_DATABASE=1
 to run it against the application's configured database. The tests then require
-a local database named ``ide``, the initial revision, and no unrelated tables.
+a local database named ``ide``, revision ``0002_catalog_schema``, the eight
+catalog tables in ``ide_catalog``, and no unrelated tables there.
 Every write is rolled back.
 """
 
@@ -47,22 +48,46 @@ def connection() -> Iterator[Connection]:
     with engine.connect() as probe:
         tables = set(
             probe.execute(
-                text("select tablename from pg_tables where schemaname = 'public'")
+                text("select tablename from pg_tables where schemaname = 'ide_catalog'")
+            ).scalars()
+        )
+        public_catalog = set(
+            probe.execute(
+                text(
+                    """
+                    select tablename
+                    from pg_tables
+                    where schemaname = 'public'
+                      and tablename in (
+                        'data_source',
+                        'data_resource',
+                        'data_resource_column',
+                        'dataset',
+                        'dataset_metadata',
+                        'dataset_publication',
+                        'geonetwork_instance',
+                        'geoserver_instance',
+                        'alembic_version'
+                      )
+                    """
+                )
             ).scalars()
         )
         try:
             revision = (
-                probe.execute(text("select version_num from alembic_version")).scalars().all()
+                probe.execute(text("select version_num from ide_catalog.alembic_version"))
+                .scalars()
+                .all()
             )
         except ProgrammingError:
             revision = []
     unexpected = tables - CATALOG_TABLES - {"alembic_version"}
-    if unexpected or not CATALOG_TABLES.issubset(tables):
+    if unexpected or not CATALOG_TABLES.issubset(tables) or public_catalog:
         engine.dispose()
-        pytest.skip("The local database does not contain only the initial catalog.")
-    if revision != ["0001_internal_catalog"]:
+        pytest.skip("The local database does not contain only the catalog schema.")
+    if revision != ["0002_catalog_schema"]:
         engine.dispose()
-        pytest.skip("The local database is not at revision 0001_internal_catalog.")
+        pytest.skip("The local database is not at revision 0002_catalog_schema.")
 
     with engine.connect() as db_connection:
         transaction = db_connection.begin()
@@ -77,7 +102,7 @@ def test_source_defaults_and_unique_name(connection: Connection) -> None:
     created = connection.execute(
         text(
             """
-            INSERT INTO data_source (name, host, database_name, username)
+            INSERT INTO ide_catalog.data_source (name, host, database_name, username)
             VALUES ('source-a', '127.0.0.1', 'geo', 'reader')
             RETURNING port, is_active, credential_reference
             """
@@ -90,7 +115,7 @@ def test_source_defaults_and_unique_name(connection: Connection) -> None:
         connection.execute(
             text(
                 """
-                INSERT INTO data_source (name, host, database_name, username)
+                INSERT INTO ide_catalog.data_source (name, host, database_name, username)
                 VALUES ('source-a', '10.0.0.8', 'other', 'writer')
                 """
             )
@@ -110,7 +135,7 @@ def test_one_dataset_per_resource_and_initial_state(connection: Connection) -> N
     created = connection.execute(
         text(
             """
-            INSERT INTO dataset (resource_id, code, name)
+            INSERT INTO ide_catalog.dataset (resource_id, code, name)
             VALUES (:resource_id, 'roads', 'Roads')
             RETURNING status, visibility
             """
@@ -123,7 +148,7 @@ def test_one_dataset_per_resource_and_initial_state(connection: Connection) -> N
         connection.execute(
             text(
                 """
-                INSERT INTO dataset (resource_id, code, name)
+                INSERT INTO ide_catalog.dataset (resource_id, code, name)
                 VALUES (:resource_id, 'roads-copy', 'Roads copy')
                 """
             ),
@@ -138,7 +163,7 @@ def test_dataset_status_and_visibility_are_checked(connection: Connection) -> No
         connection.execute(
             text(
                 """
-                INSERT INTO dataset (resource_id, code, name, status, visibility)
+                INSERT INTO ide_catalog.dataset (resource_id, code, name, status, visibility)
                 VALUES (:resource_id, 'roads', 'Roads', 'RESTRICTED', 'PRIVATE')
                 """
             ),
@@ -152,7 +177,7 @@ def test_one_primary_geometry_and_column_defaults(connection: Connection) -> Non
     created = connection.execute(
         text(
             """
-            INSERT INTO data_resource_column (resource_id, column_name)
+            INSERT INTO ide_catalog.data_resource_column (resource_id, column_name)
             VALUES (:resource_id, 'name')
             RETURNING is_visible, is_editable, is_required, is_primary_geometry
             """
@@ -166,7 +191,9 @@ def test_one_primary_geometry_and_column_defaults(connection: Connection) -> Non
     connection.execute(
         text(
             """
-            INSERT INTO data_resource_column (resource_id, column_name, is_primary_geometry)
+            INSERT INTO ide_catalog.data_resource_column (
+                resource_id, column_name, is_primary_geometry
+            )
             VALUES (:resource_id, 'geom', true)
             """
         ),
@@ -176,7 +203,7 @@ def test_one_primary_geometry_and_column_defaults(connection: Connection) -> Non
         connection.execute(
             text(
                 """
-                INSERT INTO data_resource_column
+                INSERT INTO ide_catalog.data_resource_column
                     (resource_id, column_name, is_primary_geometry)
                 VALUES (:resource_id, 'geom_2', true)
                 """
@@ -191,7 +218,7 @@ def test_display_names_must_be_a_json_object(connection: Connection) -> None:
     connection.execute(
         text(
             """
-            INSERT INTO data_resource_column (resource_id, column_name, display_names)
+            INSERT INTO ide_catalog.data_resource_column (resource_id, column_name, display_names)
             VALUES (:resource_id, 'name', '{"es": "Nombre"}'::jsonb)
             """
         ),
@@ -201,7 +228,9 @@ def test_display_names_must_be_a_json_object(connection: Connection) -> None:
         connection.execute(
             text(
                 """
-                INSERT INTO data_resource_column (resource_id, column_name, display_names)
+                INSERT INTO ide_catalog.data_resource_column (
+                    resource_id, column_name, display_names
+                )
                 VALUES (:resource_id, 'other', '["Nombre"]'::jsonb)
                 """
             ),
@@ -219,7 +248,7 @@ def test_publication_layer_belongs_to_one_dataset(connection: Connection) -> Non
     connection.execute(
         text(
             """
-            INSERT INTO dataset_publication
+            INSERT INTO ide_catalog.dataset_publication
                 (dataset_id, geoserver_id, workspace_name, layer_name)
             VALUES (:dataset_id, :geoserver_id, 'cadastre', 'roads')
             """
@@ -229,7 +258,7 @@ def test_publication_layer_belongs_to_one_dataset(connection: Connection) -> Non
     connection.execute(
         text(
             """
-            INSERT INTO dataset_publication
+            INSERT INTO ide_catalog.dataset_publication
                 (dataset_id, geoserver_id, workspace_name, layer_name)
             VALUES (:dataset_id, :geoserver_id, 'cadastre', 'blocks')
             """
@@ -240,7 +269,7 @@ def test_publication_layer_belongs_to_one_dataset(connection: Connection) -> Non
         connection.execute(
             text(
                 """
-                INSERT INTO dataset_publication
+                INSERT INTO ide_catalog.dataset_publication
                     (dataset_id, geoserver_id, workspace_name, layer_name)
                 VALUES (:dataset_id, :geoserver_id, 'cadastre', 'roads')
                 """
@@ -257,7 +286,9 @@ def test_one_primary_metadata_record_and_text_uuid(connection: Connection) -> No
     connection.execute(
         text(
             """
-            INSERT INTO dataset_metadata (dataset_id, geonetwork_id, record_uuid, is_primary)
+            INSERT INTO ide_catalog.dataset_metadata (
+                dataset_id, geonetwork_id, record_uuid, is_primary
+            )
             VALUES (:dataset_id, :geonetwork_id, 'not-a-postgres-uuid', false)
             """
         ),
@@ -266,7 +297,9 @@ def test_one_primary_metadata_record_and_text_uuid(connection: Connection) -> No
     connection.execute(
         text(
             """
-            INSERT INTO dataset_metadata (dataset_id, geonetwork_id, record_uuid, is_primary)
+            INSERT INTO ide_catalog.dataset_metadata (
+                dataset_id, geonetwork_id, record_uuid, is_primary
+            )
             VALUES (:dataset_id, :geonetwork_id, 'second-record', true)
             """
         ),
@@ -276,7 +309,7 @@ def test_one_primary_metadata_record_and_text_uuid(connection: Connection) -> No
         connection.execute(
             text(
                 """
-                INSERT INTO dataset_metadata
+                INSERT INTO ide_catalog.dataset_metadata
                     (dataset_id, geonetwork_id, record_uuid, is_primary)
                 VALUES (:dataset_id, :geonetwork_id, 'third-record', true)
                 """
@@ -290,7 +323,7 @@ def test_referenced_source_cannot_be_deleted(connection: Connection) -> None:
     _resource(connection, source_id, "public", "roads")
     with pytest.raises(IntegrityError):
         connection.execute(
-            text("DELETE FROM data_source WHERE id = :source_id"),
+            text("DELETE FROM ide_catalog.data_source WHERE id = :source_id"),
             {"source_id": source_id},
         )
 
@@ -303,7 +336,7 @@ def test_referenced_dataset_cannot_be_deleted(connection: Connection) -> None:
     connection.execute(
         text(
             """
-            INSERT INTO dataset_publication
+            INSERT INTO ide_catalog.dataset_publication
                 (dataset_id, geoserver_id, workspace_name, layer_name)
             VALUES (:dataset_id, :geoserver_id, 'cadastre', 'roads')
             """
@@ -312,7 +345,7 @@ def test_referenced_dataset_cannot_be_deleted(connection: Connection) -> None:
     )
     with pytest.raises(IntegrityError):
         connection.execute(
-            text("DELETE FROM dataset WHERE id = :dataset_id"),
+            text("DELETE FROM ide_catalog.dataset WHERE id = :dataset_id"),
             {"dataset_id": dataset_id},
         )
 
@@ -336,7 +369,7 @@ def _source(connection: Connection, name: str) -> int:
     return connection.execute(
         text(
             """
-            INSERT INTO data_source (name, host, database_name, username)
+            INSERT INTO ide_catalog.data_source (name, host, database_name, username)
             VALUES (:name, '127.0.0.1', 'geo', 'reader')
             RETURNING id
             """
@@ -349,7 +382,7 @@ def _resource(connection: Connection, source_id: int, schema_name: str, object_n
     return connection.execute(
         text(
             """
-            INSERT INTO data_resource (source_id, schema_name, object_name, object_type)
+            INSERT INTO ide_catalog.data_resource (source_id, schema_name, object_name, object_type)
             VALUES (:source_id, :schema_name, :object_name, 'TABLE')
             RETURNING id
             """
@@ -366,7 +399,7 @@ def _dataset(connection: Connection, resource_id: int, code: str) -> int:
     return connection.execute(
         text(
             """
-            INSERT INTO dataset (resource_id, code, name)
+            INSERT INTO ide_catalog.dataset (resource_id, code, name)
             VALUES (:resource_id, :code, :code)
             RETURNING id
             """
@@ -379,7 +412,7 @@ def _geoserver(connection: Connection, name: str) -> int:
     return connection.execute(
         text(
             """
-            INSERT INTO geoserver_instance (name, base_url)
+            INSERT INTO ide_catalog.geoserver_instance (name, base_url)
             VALUES (:name, :base_url)
             RETURNING id
             """
@@ -392,7 +425,7 @@ def _geonetwork(connection: Connection, name: str) -> int:
     return connection.execute(
         text(
             """
-            INSERT INTO geonetwork_instance (name, base_url)
+            INSERT INTO ide_catalog.geonetwork_instance (name, base_url)
             VALUES (:name, :base_url)
             RETURNING id
             """

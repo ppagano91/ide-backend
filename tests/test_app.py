@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from ide.api.router import build_api_router
 from ide.core.config import Settings, get_settings
-from ide.core.database import Base, get_db
+from ide.core.database import CATALOG_SCHEMA, Base, get_db
 from ide.main import create_app
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,14 +61,17 @@ def test_catalog_models_register_eight_tables() -> None:
 
     configure_mappers()
     assert set(Base.metadata.tables) == {
-        "data_source",
-        "data_resource",
-        "data_resource_column",
-        "dataset",
-        "dataset_metadata",
-        "dataset_publication",
-        "geonetwork_instance",
-        "geoserver_instance",
+        f"{CATALOG_SCHEMA}.{name}"
+        for name in (
+            "data_source",
+            "data_resource",
+            "data_resource_column",
+            "dataset",
+            "dataset_metadata",
+            "dataset_publication",
+            "geonetwork_instance",
+            "geoserver_instance",
+        )
     }
     assert ide.modules.registry.Dataset.__tablename__ == "dataset"
 
@@ -76,7 +79,7 @@ def test_catalog_models_register_eight_tables() -> None:
 def test_initial_revision_exists() -> None:
     versions = ROOT / "migrations" / "versions"
     scripts = sorted(path.name for path in versions.glob("*.py"))
-    assert scripts == ["0001_internal_catalog.py"]
+    assert scripts == ["0001_internal_catalog.py", "0002_catalog_schema.py"]
 
 
 def test_module_routers_register_on_the_versioned_api() -> None:

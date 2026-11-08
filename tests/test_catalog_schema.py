@@ -10,7 +10,7 @@ from sqlalchemy.orm import configure_mappers
 from sqlalchemy.sql.schema import ForeignKeyConstraint
 
 import ide.modules.registry  # noqa: F401
-from ide.core.database import Base
+from ide.core.database import CATALOG_SCHEMA, Base
 from ide.modules.registry import (
     DataResource,
     DataResourceColumn,
@@ -34,7 +34,8 @@ EXPECTED_TABLES = {
 
 def test_registry_contains_only_the_catalog_tables() -> None:
     configure_mappers()
-    assert set(Base.metadata.tables) == EXPECTED_TABLES
+    assert set(Base.metadata.tables) == {_qualified(name) for name in EXPECTED_TABLES}
+    assert {table.schema for table in Base.metadata.tables.values()} == {CATALOG_SCHEMA}
 
 
 def test_primary_keys_are_bigint_identities() -> None:
@@ -50,6 +51,7 @@ def test_foreign_keys_restrict_deletion() -> None:
     ]
     assert foreign_keys
     assert {foreign_key.ondelete for foreign_key in foreign_keys} == {"RESTRICT"}
+    assert {foreign_key.column.table.schema for foreign_key in foreign_keys} == {CATALOG_SCHEMA}
 
 
 def test_expected_constraints_and_indexes_are_named() -> None:
@@ -81,10 +83,10 @@ def test_partial_unique_indexes_allow_one_primary_row() -> None:
 
 
 def test_server_defaults_match_the_agreed_initial_state() -> None:
-    dataset = Base.metadata.tables["dataset"]
-    column = Base.metadata.tables["data_resource_column"]
-    source = Base.metadata.tables["data_source"]
-    publication = Base.metadata.tables["dataset_publication"]
+    dataset = _table("dataset")
+    column = _table("data_resource_column")
+    source = _table("data_source")
+    publication = _table("dataset_publication")
     assert "INACTIVE" in str(dataset.c.status.server_default.arg)
     assert "PRIVATE" in str(dataset.c.visibility.server_default.arg)
     assert "PENDING" in str(publication.c.validation_status.server_default.arg)
@@ -104,7 +106,7 @@ def test_catalog_has_no_geometry_or_password_columns() -> None:
 
 
 def test_record_uuid_is_text_and_timestamps_are_timezone_aware() -> None:
-    metadata = Base.metadata.tables["dataset_metadata"]
+    metadata = _table("dataset_metadata")
     assert metadata.c.record_uuid.type.length == 128
     assert type(metadata.c.record_uuid.type).__name__ == "String"
     for table in Base.metadata.tables.values():
@@ -133,6 +135,23 @@ def test_resource_has_at_most_one_dataset() -> None:
     assert DataSource.resources.property.uselist is True
 
 
+def test_autogenerate_ignores_objects_outside_the_catalog() -> None:
+    from types import SimpleNamespace
+
+    from ide.core.database import include_catalog_name, include_catalog_object
+
+    inside = SimpleNamespace(schema=CATALOG_SCHEMA)
+    outside = SimpleNamespace(schema="gis")
+    column = SimpleNamespace(schema=None, table=inside)
+    assert include_catalog_name("public", "schema", {}) is False
+    assert include_catalog_name("gis", "schema", {}) is False
+    assert include_catalog_name(CATALOG_SCHEMA, "schema", {}) is True
+    assert include_catalog_object(outside, "parcels", "table", True, None) is False
+    assert include_catalog_object(inside, "data_source", "table", True, None) is True
+    assert include_catalog_object(inside, "alembic_version", "table", True, None) is False
+    assert include_catalog_object(column, "name", "column", True, None) is True
+
+
 def test_registry_import_does_not_require_database_settings(tmp_path: Path) -> None:
     env = os.environ.copy()
     for name in list(env):
@@ -149,5 +168,13 @@ def test_registry_import_does_not_require_database_settings(tmp_path: Path) -> N
     assert completed.returncode == 0, completed.stderr
 
 
+def _table(table_name: str):
+    return Base.metadata.tables[_qualified(table_name)]
+
+
+def _qualified(table_name: str) -> str:
+    return f"{CATALOG_SCHEMA}.{table_name}"
+
+
 def _index(table_name: str, index_name: str):
-    return {index.name: index for index in Base.metadata.tables[table_name].indexes}[index_name]
+    return {index.name: index for index in _table(table_name).indexes}[index_name]

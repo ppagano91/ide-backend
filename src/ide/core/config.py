@@ -11,6 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ide.core.security import ALLOWED_JWT_ALGORITHMS
 from ide.modules.auth.identity import Permission
+from ide.modules.data_resources.policy import parse_allowed_schemas
 from ide.modules.data_sources.destinations import parse_allowed_targets
 
 EnvironmentName = Literal["local", "test", "staging", "production"]
@@ -56,6 +57,7 @@ class Settings(BaseSettings):
     data_source_allowed_targets: tuple[str, ...] = ()
     data_source_connect_timeout_seconds: int = Field(default=5, ge=1, le=30)
     data_source_sslmode: DataSourceSslMode = "require"
+    data_resource_allowed_schemas: tuple[str, ...] = ()
 
     @field_validator("database_url", mode="before")
     @classmethod
@@ -180,6 +182,14 @@ class Settings(BaseSettings):
             f"{address}:{port}" if ":" not in address else f"[{address}]:{port}"
             for address, port in sorted(parsed)
         )
+
+    @field_validator("data_resource_allowed_schemas", mode="before")
+    @classmethod
+    def allowed_resource_schemas(cls, value: object) -> tuple[str, ...]:
+        try:
+            return parse_allowed_schemas(_string_items(value))
+        except ValueError as exc:
+            raise ValueError("IDE_DATA_RESOURCE_ALLOWED_SCHEMAS has an invalid schema.") from exc
 
     @field_validator("api_v1_prefix")
     @classmethod

@@ -21,7 +21,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from ide.core.database import Base
+from ide.core.database import CATALOG_SCHEMA, Base, in_catalog
 from ide.core.timestamps import TimestampMixin
 from ide.modules.states import AvailabilityStatus, ValidationStatus, sql_in
 
@@ -38,7 +38,7 @@ class GeoserverInstance(TimestampMixin, Base):
     """
 
     __tablename__ = "geoserver_instance"
-    __table_args__ = (
+    __table_args__ = in_catalog(
         UniqueConstraint("name", name="uq_geoserver_instance_name"),
         UniqueConstraint("base_url", name="uq_geoserver_instance_base_url"),
         CheckConstraint(
@@ -79,7 +79,7 @@ class DatasetPublication(TimestampMixin, Base):
     """
 
     __tablename__ = "dataset_publication"
-    __table_args__ = (
+    __table_args__ = in_catalog(
         UniqueConstraint(
             "geoserver_id",
             "workspace_name",
@@ -95,12 +95,16 @@ class DatasetPublication(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     dataset_id: Mapped[int] = mapped_column(
-        ForeignKey("dataset.id", name="fk_dataset_publication_dataset_id", ondelete="RESTRICT"),
+        ForeignKey(
+            f"{CATALOG_SCHEMA}.dataset.id",
+            name="fk_dataset_publication_dataset_id",
+            ondelete="RESTRICT",
+        ),
         nullable=False,
     )
     geoserver_id: Mapped[int] = mapped_column(
         ForeignKey(
-            "geoserver_instance.id",
+            f"{CATALOG_SCHEMA}.geoserver_instance.id",
             name="fk_dataset_publication_geoserver_id",
             ondelete="RESTRICT",
         ),

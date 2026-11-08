@@ -1,0 +1,567 @@
+"""Discovery and registration tests. They do not open an external database."""
+
+import re
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
+
+from ide.main import create_app
+from ide.modules.auth.jwks import JwksClient
+from ide.modules.data_resources.introspection import (
+    ColumnFact,
+    ConnectivityFailed,
+    DiscoveredRelation,
+    ForeignKeyFact,
+    GeometryFact,
+    KeyFact,
+    PrivilegeRejected,
+    RelationDetail,
+)
+from ide.modules.data_resources.models import DataResource
+from ide.modules.data_resources.policy import SchemaPolicy
+from ide.modules.data_resources.router import get_data_resource_service
+from ide.modules.data_resources.service import DataResourceService
+from ide.modules.data_sources.destinations import DestinationPolicy
+from ide.modules.data_sources.models import DataSource
+from ide.modules.data_sources.secrets import CredentialUnavailable
+from ide.modules.data_sources.service import InternalCatalog
+from test_auth import JWK_A, _claims, _settings, _token
+
+DISCOVER_ROLE = "ide-resource-reader"
+MANAGE_ROLE = "ide-resource-manager"
+SECRET = "super-secret-value"
+ROOT = Path(__file__).resolve().parents[1]
+_WRITE_SQL = re.compile(r"(?im)^\s*(insert|update|delete|drop|truncate|alter|create)\b")
+
+
+class MemoryRepository:
+    def __init__(self) -> None:
+        self.sources: dict[int, DataSource] = {}
+        self.rows: dict[int, DataResource] = {}
+        self._next = 1
+        self.fail_insert = False
+
+    def list_resources(
+        self,
+        *,
+        source_id: int | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[DataResource], int]:
+        ordered = [self.rows[key] for key in sorted(self.rows)]
+        if source_id is not None:
+            ordered = [row for row in ordered if row.source_id == source_id]
+        return ordered[offset : offset + limit], len(ordered)
+
+    def get(self, resource_id: int) -> DataResource | None:
+        return self.rows.get(resource_id)
+
+    def find_identity(
+        self,
+        source_id: int,
+        schema_name: str,
+        object_name: str,
+    ) -> DataResource | None:
+        for row in self.rows.values():
+            if (
+                row.source_id == source_id
+                and row.schema_name == schema_name
+                and row.object_name == object_name
+            ):
+                return row
+        return None
+
+    def get_source(self, source_id: int) -> DataSource | None:
+        return self.sources.get(source_id)
+
+    def add(self, resource: DataResource) -> DataResource:
+        if self.fail_insert or self.find_identity(
+            resource.source_id,
+            resource.schema_name,
+            resource.object_name,
+        ):
+            raise IntegrityError("insert", {}, Exception("duplicate"))
+        now = datetime.now(UTC)
+        resource.id = self._next
+        resource.created_at = now
+        resource.updated_at = now
+        self.rows[resource.id] = resource
+        self._next += 1
+        return resource
+
+    def save(self, resource: DataResource) -> DataResource:
+        resource.updated_at = datetime.now(UTC)
+        self.rows[resource.id] = resource
+        return resource
+
+
+class FakeSecrets:
+    def resolve(self, reference: str | None) -> str:
+        if reference == "env:POSTGIS_PASSWORD":
+            return SECRET
+        raise CredentialUnavailable
+
+
+class FakeIntrospector:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.passwords: list[str] = []
+        self.error: Exception | None = None
+        self.missing: set[str] = set()
+        self.kind = "TABLE"
+
+    def list_schemas(self, **kwargs: object) -> tuple[list[str], int]:
+        self._touch("schemas", kwargs)
+        return ["gis"], 1
+
+    def list_relations(self, **kwargs: object) -> tuple[list[DiscoveredRelation], int]:
+        self._touch("relations", kwargs)
+        rows = [
+            DiscoveredRelation("gis", "parcels", "TABLE"),
+            DiscoveredRelation("gis", "parcel_names", "VIEW"),
+            DiscoveredRelation("gis", "parcel_summary", "MATERIALIZED_VIEW"),
+        ]
+        return rows, len(rows)
+
+    def describe(self, **kwargs: object) -> RelationDetail | None:
+        self._touch("describe", kwargs)
+        name = str(kwargs["object_name"])
+        if name in self.missing:
+            return None
+        if name == "owners":
+            return _owners()
+        detail = _parcels()
+        if name == "parcel_names":
+            return RelationDetail(
+                schema_name="gis",
+                object_name="parcel_names",
+                object_type="VIEW",
+                columns=detail.columns[:3],
+                primary_key=None,
+                foreign_keys=(),
+                geometries=(),
+            )
+        return RelationDetail(
+            schema_name=detail.schema_name,
+            object_name=name,
+            object_type=self.kind,
+            columns=detail.columns,
+            primary_key=detail.primary_key,
+            foreign_keys=detail.foreign_keys,
+            geometries=detail.geometries,
+        )
+
+    def _touch(self, operation: str, kwargs: dict[str, object]) -> None:
+        self.calls.append(operation)
+        self.passwords.append(str(kwargs.get("password")))
+        if self.error is not None:
+            raise self.error
+
+
+class JwksEndpoint:
+    def transport(self) -> httpx.MockTransport:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"keys": [JWK_A]})
+
+        return httpx.MockTransport(handler)
+
+
+def _parcels() -> RelationDetail:
+    return RelationDetail(
+        schema_name="gis",
+        object_name="parcels",
+        object_type="TABLE",
+        columns=(
+            ColumnFact("country_code", "text", False, 1),
+            ColumnFact("local_id", "integer", False, 2),
+            ColumnFact("name", "text", True, 3),
+            ColumnFact("geom", "geometry(Point,4326)", False, 4),
+            ColumnFact("loose", "geometry", True, 5),
+        ),
+        primary_key=KeyFact("parcels_pkey", ("country_code", "local_id")),
+        foreign_keys=(),
+        geometries=(
+            GeometryFact("geom", "geometry", "POINT", 4326, 2),
+            GeometryFact("loose", "geometry", None, None, None),
+        ),
+    )
+
+
+def _owners() -> RelationDetail:
+    return RelationDetail(
+        schema_name="gis",
+        object_name="owners",
+        object_type="TABLE",
+        columns=(
+            ColumnFact("owner_id", "integer", False, 1),
+            ColumnFact("country_code", "text", False, 2),
+            ColumnFact("local_id", "integer", False, 3),
+        ),
+        primary_key=KeyFact("owners_pkey", ("owner_id",)),
+        foreign_keys=(
+            ForeignKeyFact(
+                "owners_parcel_fkey",
+                ("country_code", "local_id"),
+                "gis",
+                "parcels",
+                ("country_code", "local_id"),
+            ),
+        ),
+        geometries=(),
+    )
+
+
+def _source(**overrides: object) -> DataSource:
+    now = datetime.now(UTC)
+    source = DataSource(
+        name="cadastre",
+        host="203.0.113.10",
+        port=5432,
+        database_name="geo",
+        username="reader",
+        credential_reference="env:POSTGIS_PASSWORD",
+        is_active=True,
+    )
+    source.id = 1
+    source.created_at = now
+    source.updated_at = now
+    for key, value in overrides.items():
+        setattr(source, key, value)
+    return source
+
+
+@pytest.fixture
+def api() -> Iterator[tuple[TestClient, MemoryRepository, FakeIntrospector]]:
+    settings = _settings(
+        data_source_allowed_targets="203.0.113.10:5432,127.0.0.1:5432",
+        data_resource_allowed_schemas="gis",
+        auth_permission_roles={
+            "data_sources:manage": ["ide-data-sources-manager"],
+            "data_resources:discover": [DISCOVER_ROLE],
+            "data_resources:manage": [MANAGE_ROLE],
+        },
+    )
+    application = create_app(settings)
+    repository = MemoryRepository()
+    repository.sources[1] = _source()
+    introspector = FakeIntrospector()
+    application.state.jwks_client = JwksClient(
+        "https://idp.example/realms/ide/protocol/openid-connect/certs",
+        timeout_seconds=1,
+        cache_seconds=300,
+        transport=JwksEndpoint().transport(),
+    )
+    service = DataResourceService(
+        repository,  # type: ignore[arg-type]
+        DestinationPolicy.from_entries(settings.data_source_allowed_targets),
+        SchemaPolicy.from_entries(settings.data_resource_allowed_schemas),
+        FakeSecrets(),  # type: ignore[arg-type]
+        introspector,  # type: ignore[arg-type]
+        InternalCatalog.from_url(settings.database_url.get_secret_value()),
+    )
+    application.dependency_overrides[get_data_resource_service] = lambda: service
+    with TestClient(application) as test_client:
+        yield test_client, repository, introspector
+
+
+def _auth(*roles: str) -> dict[str, str]:
+    claims = _claims(realm_access={"roles": list(roles)})
+    return {"Authorization": f"Bearer {_token(claims)}"}
+
+
+def test_discovery_queries_do_not_write() -> None:
+    source = (ROOT / "src" / "ide" / "modules" / "data_resources" / "introspection.py").read_text(
+        encoding="utf-8"
+    )
+    assert _WRITE_SQL.search(source) is None
+    assert "default_transaction_read_only=on" in source
+    assert "ide_catalog" in source
+
+
+def test_discovery_requires_authentication(api) -> None:
+    test_client, _repository, introspector = api
+    response = test_client.get("/api/v1/data-sources/1/schemas")
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthenticated"
+    assert introspector.calls == []
+
+
+def test_authenticated_user_without_resource_permission_is_forbidden(api) -> None:
+    test_client, _repository, introspector = api
+    headers = _auth("ide-data-sources-manager")
+    discovered = test_client.get("/api/v1/data-sources/1/schemas", headers=headers)
+    registered = test_client.post(
+        "/api/v1/data-resources",
+        json={"source_id": 1, "schema_name": "gis", "object_name": "parcels"},
+        headers=headers,
+    )
+    assert discovered.status_code == 403
+    assert registered.status_code == 403
+    assert introspector.calls == []
+
+
+def test_discover_permission_cannot_register(api) -> None:
+    test_client, _repository, introspector = api
+    response = test_client.post(
+        "/api/v1/data-resources",
+        json={"source_id": 1, "schema_name": "gis", "object_name": "parcels"},
+        headers=_auth(DISCOVER_ROLE),
+    )
+    assert response.status_code == 403
+    assert introspector.calls == []
+
+
+def test_manage_permission_cannot_browse(api) -> None:
+    test_client, _repository, introspector = api
+    response = test_client.get("/api/v1/data-sources/1/resources", headers=_auth(MANAGE_ROLE))
+    assert response.status_code == 403
+    assert introspector.calls == []
+
+
+def test_inactive_source_is_not_contacted(api) -> None:
+    test_client, repository, introspector = api
+    repository.sources[1] = _source(is_active=False)
+    response = test_client.get("/api/v1/data-sources/1/schemas", headers=_auth(DISCOVER_ROLE))
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "source_inactive"
+    assert introspector.calls == []
+
+
+def test_empty_allow_list_returns_no_schemas_without_connecting() -> None:
+    settings = _settings(
+        data_source_allowed_targets="203.0.113.10:5432",
+        auth_permission_roles={"data_resources:discover": [DISCOVER_ROLE]},
+    )
+    application = create_app(settings)
+    repository = MemoryRepository()
+    repository.sources[1] = _source()
+    introspector = FakeIntrospector()
+    application.state.jwks_client = JwksClient(
+        "https://idp.example/realms/ide/protocol/openid-connect/certs",
+        timeout_seconds=1,
+        cache_seconds=300,
+        transport=JwksEndpoint().transport(),
+    )
+    service = DataResourceService(
+        repository,  # type: ignore[arg-type]
+        DestinationPolicy.from_entries(settings.data_source_allowed_targets),
+        SchemaPolicy.from_entries(()),
+        FakeSecrets(),  # type: ignore[arg-type]
+        introspector,  # type: ignore[arg-type]
+        InternalCatalog.from_url(settings.database_url.get_secret_value()),
+    )
+    application.dependency_overrides[get_data_resource_service] = lambda: service
+    with TestClient(application) as test_client:
+        response = test_client.get("/api/v1/data-sources/1/schemas", headers=_auth(DISCOVER_ROLE))
+    assert response.status_code == 200
+    assert response.json()["items"] == []
+    assert introspector.calls == []
+
+
+def test_reserved_and_unlisted_schemas_are_rejected(api) -> None:
+    test_client, _repository, introspector = api
+    headers = _auth(DISCOVER_ROLE)
+    reserved = test_client.get(
+        "/api/v1/data-sources/1/resources",
+        params={"schema_name": "ide_catalog"},
+        headers=headers,
+    )
+    unlisted = test_client.get(
+        "/api/v1/data-sources/1/resources",
+        params={"schema_name": "secret"},
+        headers=headers,
+    )
+    assert reserved.status_code == 422
+    assert reserved.json()["error"]["code"] == "schema_not_allowed"
+    assert unlisted.status_code == 422
+    assert unlisted.json()["error"]["code"] == "schema_not_allowed"
+    assert introspector.calls == []
+
+
+def test_discovery_returns_relations_keys_and_geometries(api) -> None:
+    test_client, _repository, introspector = api
+    headers = _auth(DISCOVER_ROLE)
+    schemas = test_client.get("/api/v1/data-sources/1/schemas", headers=headers)
+    relations = test_client.get("/api/v1/data-sources/1/resources", headers=headers)
+    detail = test_client.get("/api/v1/data-sources/1/resources/gis/parcels", headers=headers)
+    owners = test_client.get("/api/v1/data-sources/1/resources/gis/owners", headers=headers)
+    assert schemas.status_code == 200
+    assert schemas.json()["items"] == ["gis"]
+    assert relations.status_code == 200
+    assert {item["object_type"] for item in relations.json()["items"]} == {
+        "TABLE",
+        "VIEW",
+        "MATERIALIZED_VIEW",
+    }
+    body = detail.json()
+    assert body["primary_key"]["columns"] == ["country_code", "local_id"]
+    assert body["columns"][2]["name"] == "name"
+    assert body["geometries"][0]["geometry_type"] == "POINT"
+    assert body["geometries"][0]["srid"] == 4326
+    assert body["geometries"][1]["srid"] is None
+    assert owners.json()["foreign_keys"][0]["columns"] == ["country_code", "local_id"]
+    assert set(introspector.passwords) == {SECRET}
+    assert introspector.calls == ["schemas", "relations", "describe", "describe"]
+
+
+def test_registration_stays_inactive_and_rejects_duplicates(api) -> None:
+    test_client, repository, introspector = api
+    headers = _auth(MANAGE_ROLE)
+    payload = {"source_id": 1, "schema_name": "gis", "object_name": "parcels"}
+    created = test_client.post("/api/v1/data-resources", json=payload, headers=headers)
+    assert created.status_code == 201
+    body = created.json()
+    assert body["is_active"] is False
+    assert body["validation_status"] == "VALID"
+    assert body["object_type"] == "TABLE"
+    assert body["display_srid"] is None
+    assert SECRET not in created.text
+    duplicate = test_client.post("/api/v1/data-resources", json=payload, headers=headers)
+    assert duplicate.status_code == 409
+    assert duplicate.json()["error"]["code"] == "resource_conflict"
+    assert len(repository.rows) == 1
+    assert introspector.calls == ["describe"]
+    rejected = test_client.post(
+        "/api/v1/data-resources",
+        json={**payload, "object_type": "VIEW", "password": SECRET},
+        headers=headers,
+    )
+    assert rejected.status_code == 422
+    assert SECRET not in rejected.text
+
+
+def test_missing_object_is_not_registered(api) -> None:
+    test_client, repository, introspector = api
+    introspector.missing.add("missing")
+    response = test_client.post(
+        "/api/v1/data-resources",
+        json={"source_id": 1, "schema_name": "gis", "object_name": "missing"},
+        headers=_auth(MANAGE_ROLE),
+    )
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "object_not_found"
+    assert repository.rows == {}
+
+
+def test_verify_marks_a_removed_relation_without_deleting_the_row(api) -> None:
+    test_client, repository, introspector = api
+    headers = _auth(MANAGE_ROLE)
+    created = test_client.post(
+        "/api/v1/data-resources",
+        json={"source_id": 1, "schema_name": "gis", "object_name": "parcels"},
+        headers=headers,
+    )
+    resource_id = created.json()["id"]
+    introspector.missing.add("parcels")
+    verified = test_client.post(f"/api/v1/data-resources/{resource_id}/verify", headers=headers)
+    assert verified.status_code == 200
+    assert verified.json()["outcome"] == "not_found"
+    assert verified.json()["validation_status"] == "NOT_FOUND"
+    assert resource_id in repository.rows
+
+
+def test_verify_keeps_the_last_conclusive_result_when_the_source_is_down(api) -> None:
+    test_client, repository, introspector = api
+    headers = _auth(MANAGE_ROLE)
+    created = test_client.post(
+        "/api/v1/data-resources",
+        json={"source_id": 1, "schema_name": "gis", "object_name": "parcels"},
+        headers=headers,
+    )
+    resource_id = created.json()["id"]
+    previous = datetime(2020, 1, 1, tzinfo=UTC)
+    repository.rows[resource_id].last_checked_at = previous
+    repository.rows[resource_id].last_verified_at = previous
+    introspector.error = ConnectivityFailed()
+    verified = test_client.post(f"/api/v1/data-resources/{resource_id}/verify", headers=headers)
+    row = repository.rows[resource_id]
+    assert verified.status_code == 200
+    assert verified.json()["outcome"] == "unavailable"
+    assert row.validation_status == "VALID"
+    assert row.last_verified_at == previous
+    assert row.last_checked_at > previous
+
+
+def test_verify_reports_a_type_change_without_replacing_the_stored_type(api) -> None:
+    test_client, repository, introspector = api
+    headers = _auth(MANAGE_ROLE)
+    created = test_client.post(
+        "/api/v1/data-resources",
+        json={"source_id": 1, "schema_name": "gis", "object_name": "parcels"},
+        headers=headers,
+    )
+    resource_id = created.json()["id"]
+    introspector.kind = "VIEW"
+    verified = test_client.post(f"/api/v1/data-resources/{resource_id}/verify", headers=headers)
+    assert verified.status_code == 200
+    assert verified.json()["outcome"] == "incompatible"
+    assert repository.rows[resource_id].validation_status == "ERROR"
+    assert repository.rows[resource_id].object_type == "TABLE"
+
+
+def test_discovery_failure_does_not_invent_a_resource(api) -> None:
+    test_client, repository, introspector = api
+    introspector.error = ConnectivityFailed()
+    down = test_client.get("/api/v1/data-sources/1/schemas", headers=_auth(DISCOVER_ROLE))
+    introspector.error = PrivilegeRejected()
+    forbidden = test_client.get("/api/v1/data-sources/1/schemas", headers=_auth(DISCOVER_ROLE))
+    assert down.status_code == 422
+    assert down.json()["error"]["code"] == "connectivity_failed"
+    assert forbidden.status_code == 422
+    assert forbidden.json()["error"]["code"] == "discovery_forbidden"
+    assert repository.rows == {}
+
+
+def test_missing_credential_does_not_connect(api) -> None:
+    test_client, repository, introspector = api
+    repository.sources[1] = _source(credential_reference="env:MISSING")
+    response = test_client.get("/api/v1/data-sources/1/schemas", headers=_auth(DISCOVER_ROLE))
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "credential_unavailable"
+    assert introspector.calls == []
+
+
+def test_verify_rejects_a_schema_removed_from_the_allow_list(api) -> None:
+    test_client, repository, introspector = api
+    headers = _auth(MANAGE_ROLE)
+    created = test_client.post(
+        "/api/v1/data-resources",
+        json={"source_id": 1, "schema_name": "gis", "object_name": "parcels"},
+        headers=headers,
+    )
+    resource_id = created.json()["id"]
+    checked = repository.rows[resource_id].last_checked_at
+    repository.rows[resource_id].schema_name = "secret"
+    verified = test_client.post(f"/api/v1/data-resources/{resource_id}/verify", headers=headers)
+    assert verified.status_code == 422
+    assert verified.json()["error"]["code"] == "schema_not_allowed"
+    assert repository.rows[resource_id].last_checked_at == checked
+    assert repository.rows[resource_id].validation_status == "VALID"
+    assert introspector.calls == ["describe"]
+
+
+def test_internal_catalog_and_inactive_verification_do_not_connect(api) -> None:
+    test_client, repository, introspector = api
+    headers = _auth(MANAGE_ROLE)
+    created = test_client.post(
+        "/api/v1/data-resources",
+        json={"source_id": 1, "schema_name": "gis", "object_name": "parcels"},
+        headers=headers,
+    )
+    resource_id = created.json()["id"]
+    checked = repository.rows[resource_id].last_checked_at
+    repository.sources[1] = _source(is_active=False)
+    inactive = test_client.post(f"/api/v1/data-resources/{resource_id}/verify", headers=headers)
+    assert inactive.status_code == 409
+    assert inactive.json()["error"]["code"] == "source_inactive"
+    assert repository.rows[resource_id].last_checked_at == checked
+    repository.sources[1] = _source(host="127.0.0.1", database_name="ide_test")
+    blocked = test_client.get("/api/v1/data-sources/1/schemas", headers=_auth(DISCOVER_ROLE))
+    assert blocked.status_code == 422
+    assert blocked.json()["error"]["code"] == "internal_catalog_forbidden"
+    assert introspector.calls == ["describe"]

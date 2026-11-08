@@ -1,1 +1,1 @@
-"""Registered tables and views, plus column customizations."""
+"""On-demand discovery and registration of external PostgreSQL relations."""

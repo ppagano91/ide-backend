@@ -95,3 +95,13 @@ def test_authentication_is_unconfigured_until_issuer_and_audience_exist() -> Non
     assert configured.authentication_configured is True
     assert configured.oidc_issuer == "https://idp.example/realms/ide"
     assert configured.auth_permission_roles == {}
+
+
+def test_resource_schema_allow_list_rejects_reserved_names() -> None:
+    assert _settings().data_resource_allowed_schemas == ()
+    settings = _settings(data_resource_allowed_schemas="gis, public")
+    assert settings.data_resource_allowed_schemas == ("gis", "public")
+    with pytest.raises(ValidationError):
+        _settings(data_resource_allowed_schemas="gis,ide_catalog")
+    with pytest.raises(ValidationError):
+        _settings(data_resource_allowed_schemas="pg_temp")

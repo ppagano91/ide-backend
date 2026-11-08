@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 API_DESCRIPTION = (
     "API de la Infraestructura de Datos Espaciales. "
     "Expone la verificación de vida del proceso, la documentación OpenAPI "
-    "y la administración de conexiones externas registradas. "
+    "y la administración de conexiones y recursos externos registrados. "
     "No emite tokens ni modifica bases geográficas externas."
 )
 
@@ -65,6 +65,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "description": (
                     "Conexiones PostgreSQL/PostGIS registradas en el catálogo interno. "
                     "Requiere el permiso data_sources:manage."
+                ),
+            },
+            {
+                "name": "data-resources",
+                "description": (
+                    "Descubrimiento y registro de tablas y vistas externas. "
+                    "Descubrir requiere data_resources:discover. "
+                    "Registrar y verificar requiere data_resources:manage."
                 ),
             },
             {

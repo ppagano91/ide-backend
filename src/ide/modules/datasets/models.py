@@ -16,7 +16,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from ide.core.database import Base
+from ide.core.database import CATALOG_SCHEMA, Base, in_catalog
 from ide.core.timestamps import TimestampMixin
 from ide.modules.states import DatasetStatus, DatasetVisibility, sql_in
 
@@ -35,7 +35,7 @@ class Dataset(TimestampMixin, Base):
     """
 
     __tablename__ = "dataset"
-    __table_args__ = (
+    __table_args__ = in_catalog(
         UniqueConstraint("code", name="uq_dataset_code"),
         UniqueConstraint("resource_id", name="uq_dataset_resource_id"),
         CheckConstraint(sql_in("status", DatasetStatus), name="ck_dataset_status"),
@@ -44,7 +44,11 @@ class Dataset(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     resource_id: Mapped[int] = mapped_column(
-        ForeignKey("data_resource.id", name="fk_dataset_resource_id", ondelete="RESTRICT"),
+        ForeignKey(
+            f"{CATALOG_SCHEMA}.data_resource.id",
+            name="fk_dataset_resource_id",
+            ondelete="RESTRICT",
+        ),
         nullable=False,
     )
     code: Mapped[str] = mapped_column(String(128), nullable=False)

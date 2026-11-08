@@ -53,22 +53,24 @@ def connection() -> Iterator[Connection]:
     with engine.connect() as probe:
         tables = set(
             probe.execute(
-                text("select tablename from pg_tables where schemaname = 'public'")
+                text("select tablename from pg_tables where schemaname = 'ide_catalog'")
             ).scalars()
         )
         try:
             revision = (
-                probe.execute(text("select version_num from alembic_version")).scalars().all()
+                probe.execute(text("select version_num from ide_catalog.alembic_version"))
+                .scalars()
+                .all()
             )
         except ProgrammingError:
             revision = []
     unexpected = tables - CATALOG_TABLES - {"alembic_version"}
     if unexpected or not CATALOG_TABLES.issubset(tables):
         engine.dispose()
-        pytest.skip("The local database does not contain only the initial catalog.")
-    if revision != ["0001_internal_catalog"]:
+        pytest.skip("The local database does not contain only the catalog schema.")
+    if revision != ["0002_catalog_schema"]:
         engine.dispose()
-        pytest.skip("The local database is not at revision 0001_internal_catalog.")
+        pytest.skip("The local database is not at revision 0002_catalog_schema.")
 
     with engine.connect() as db_connection:
         transaction = db_connection.begin()
@@ -128,7 +130,7 @@ def test_catalog_rejects_duplicate_names_and_sources_in_use(
     session.execute(
         text(
             """
-            INSERT INTO data_resource (source_id, schema_name, object_name, object_type)
+            INSERT INTO ide_catalog.data_resource (source_id, schema_name, object_name, object_type)
             VALUES (:source_id, 'public', 'roads', 'TABLE')
             """
         ),

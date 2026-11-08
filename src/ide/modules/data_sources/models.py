@@ -18,7 +18,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from ide.core.database import Base
+from ide.core.database import Base, in_catalog
 from ide.core.timestamps import TimestampMixin
 
 if TYPE_CHECKING:
@@ -33,7 +33,7 @@ class DataSource(TimestampMixin, Base):
     """
 
     __tablename__ = "data_source"
-    __table_args__ = (
+    __table_args__ = in_catalog(
         UniqueConstraint("name", name="uq_data_source_name"),
         CheckConstraint("port >= 1 AND port <= 65535", name="ck_data_source_port"),
     )

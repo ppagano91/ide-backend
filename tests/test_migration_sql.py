@@ -29,6 +29,17 @@ def test_upgrade_sql_creates_the_catalog_without_dropping_tables() -> None:
     assert "DROP TABLE" not in normalized
     assert "GEOMETRY(" not in normalized
     assert "POSTGIS" not in normalized
+    assert normalized.count("SET SCHEMA IDE_CATALOG") == 8
+    assert "CREATE SCHEMA IF NOT EXISTS IDE_CATALOG" in normalized
+    assert "REVOKE ALL ON SCHEMA IDE_CATALOG FROM PUBLIC" in normalized
+
+
+def test_schema_downgrade_returns_tables_without_dropping_them() -> None:
+    sql = _render("downgrade", "0002_catalog_schema:0001_internal_catalog")
+    normalized = sql.upper()
+    assert normalized.count("SET SCHEMA PUBLIC") == 8
+    assert "DROP TABLE" not in normalized
+    assert "CASCADE" not in normalized
 
 
 def test_downgrade_sql_drops_only_the_catalog_tables() -> None:
