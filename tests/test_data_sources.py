@@ -18,6 +18,7 @@ from ide.modules.data_sources.connectivity import (
 )
 from ide.modules.data_sources.destinations import DestinationNotAllowed, DestinationPolicy
 from ide.modules.data_sources.models import DataSource
+from ide.modules.data_sources.privileges import PrivilegeRejected, search_path_includes_catalog
 from ide.modules.data_sources.router import get_data_source_service
 from ide.modules.data_sources.secrets import CredentialUnavailable
 from ide.modules.data_sources.service import DataSourceService, InternalCatalog
@@ -76,10 +77,13 @@ class FakeProbe:
     def __init__(self) -> None:
         self.calls: list[dict[str, object]] = []
         self.fail = False
+        self.privilege_rejected = False
         self.fail_hosts: set[str] = set()
 
     def check(self, **kwargs: object) -> ConnectivityReport:
         self.calls.append(kwargs)
+        if self.privilege_rejected:
+            raise PrivilegeRejected
         if self.fail or kwargs.get("host") in self.fail_hosts:
             raise ConnectivityFailed
         return ConnectivityReport(server_version="16.4", postgis_available=True)
@@ -231,7 +235,7 @@ def test_rejects_unauthorized_and_internal_destinations(api) -> None:
     )
     internal = test_client.post(
         "/api/v1/data-sources",
-        json=_body(host="127.0.0.1", database_name="ide_test"),
+        json=_body(name="same-database", host="127.0.0.1", database_name="ide_test"),
         headers=headers,
     )
     other_database = test_client.post(
@@ -239,12 +243,22 @@ def test_rejects_unauthorized_and_internal_destinations(api) -> None:
         json=_body(name="local-other", host="127.0.0.1", database_name="geo"),
         headers=headers,
     )
+    probe.privilege_rejected = True
+    blocked = test_client.post(
+        "/api/v1/data-sources",
+        json=_body(name="same-database-blocked", host="127.0.0.1", database_name="ide_test"),
+        headers=headers,
+    )
     assert hostname.status_code == 422
     assert hostname.json()["error"]["code"] == "destination_not_allowed"
     assert metadata.json()["error"]["code"] == "destination_not_allowed"
-    assert internal.json()["error"]["code"] == "internal_catalog_forbidden"
+    assert internal.status_code == 201
+    assert internal.json()["is_active"] is False
+    assert internal.json()["database_name"] == "ide_test"
     assert other_database.status_code == 201
-    assert probe.calls == []
+    assert blocked.status_code == 422
+    assert blocked.json()["error"]["code"] == "catalog_role_forbidden"
+    assert [call["database_name"] for call in probe.calls] == ["ide_test", "ide_test"]
 
 
 def test_password_is_not_an_input_or_output(api) -> None:
@@ -291,6 +305,17 @@ def test_verify_and_activation_are_explicit(api) -> None:
         test_client.get(f"/api/v1/data-sources/{source_id}", headers=headers).json()["is_active"]
         is True
     )
+
+    probe.fail = False
+    probe.privilege_rejected = True
+    revoked = test_client.post(f"/api/v1/data-sources/{source_id}/verify", headers=headers)
+    assert revoked.status_code == 422
+    assert revoked.json()["error"]["code"] == "catalog_role_forbidden"
+    assert (
+        test_client.get(f"/api/v1/data-sources/{source_id}", headers=headers).json()["is_active"]
+        is False
+    )
+    probe.privilege_rejected = False
 
     moved = test_client.patch(
         f"/api/v1/data-sources/{source_id}",
@@ -392,6 +417,21 @@ def test_failed_enable_does_not_activate_the_source(api) -> None:
     )
 
 
+def test_catalog_identity_keeps_the_role_and_not_the_password() -> None:
+    catalog = InternalCatalog.from_url(
+        "postgresql+psycopg://catalog_owner:super-secret-value@127.0.0.1:5432/ide"
+    )
+    assert catalog.role_name == "catalog_owner"
+    assert catalog.database_name == "ide"
+    assert "super-secret-value" not in repr(catalog)
+
+
+def test_search_path_detection_recognizes_the_catalog_schema() -> None:
+    assert search_path_includes_catalog('"$user", ide_catalog')
+    assert search_path_includes_catalog('"ide_catalog", public')
+    assert not search_path_includes_catalog('"$user", public')
+
+
 def test_policy_accepts_only_canonical_listed_addresses() -> None:
     policy = DestinationPolicy.from_entries(("203.0.113.10:5432", "[2001:db8::10]:5432"))
     assert policy.authorize("203.0.113.10", 5432) == "203.0.113.10"
@@ -415,7 +455,7 @@ def test_connectivity_probe_is_read_only_and_does_not_log_the_password(
             self.queries: list[str] = []
             self.closed = False
 
-        def execute(self, query: str) -> "Connection":
+        def execute(self, query: str, _parameters: object = None) -> "Connection":
             self.queries.append(query)
             self._current = query
             return self
@@ -423,6 +463,8 @@ def test_connectivity_probe_is_read_only_and_does_not_log_the_password(
         def fetchone(self) -> tuple[object, ...]:
             if "server_version" in self._current:
                 return ("16.4",)
+            if "rolsuper" in self._current or "ide_catalog" in self._current:
+                return (False,)
             return (True,)
 
         def close(self) -> None:
@@ -449,7 +491,7 @@ def test_connectivity_probe_is_read_only_and_does_not_log_the_password(
     assert seen["hostaddr"] == "203.0.113.10"
     assert seen["sslmode"] == "require"
     assert "default_transaction_read_only=on" in str(seen["options"])
-    assert all(query.startswith("SELECT") for query in connection.queries)
+    assert all(query.lstrip().startswith("SELECT") for query in connection.queries)
     assert SECRET not in caplog.text
 
     def fail(**_kwargs: object) -> None:

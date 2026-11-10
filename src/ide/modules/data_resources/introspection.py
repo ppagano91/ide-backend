@@ -12,6 +12,8 @@ from dataclasses import dataclass
 
 import psycopg
 
+from ide.modules.data_sources.privileges import PrivilegeRejected, assert_restricted
+
 logger = logging.getLogger(__name__)
 
 _KIND = {"r": "TABLE", "v": "VIEW", "m": "MATERIALIZED_VIEW"}
@@ -20,10 +22,6 @@ _RESERVED = ("ide_catalog", "information_schema", "pg_catalog", "pg_toast")
 
 class ConnectivityFailed(Exception):
     """The external database could not be reached or did not answer."""
-
-
-class PrivilegeRejected(Exception):
-    """The database role is elevated or can use the internal catalog."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +104,7 @@ class PostgresIntrospector:
         allowed_schemas: tuple[str, ...],
         limit: int,
         offset: int,
+        catalog_role: str | None = None,
     ) -> tuple[list[str], int]:
         """Return one page of allowed schemas the role can use."""
         with self._session(
@@ -114,8 +113,8 @@ class PostgresIntrospector:
             database_name=database_name,
             username=username,
             password=password,
+            catalog_role=catalog_role,
         ) as connection:
-            _reject_unsafe_role(connection)
             total = connection.execute(
                 _SCHEMA_COUNT, (list(allowed_schemas), list(_RESERVED))
             ).fetchone()
@@ -138,6 +137,7 @@ class PostgresIntrospector:
         schema_name: str | None,
         limit: int,
         offset: int,
+        catalog_role: str | None = None,
     ) -> tuple[list[DiscoveredRelation], int]:
         """Return one page of tables, views, and materialized views."""
         with self._session(
@@ -146,8 +146,8 @@ class PostgresIntrospector:
             database_name=database_name,
             username=username,
             password=password,
+            catalog_role=catalog_role,
         ) as connection:
-            _reject_unsafe_role(connection)
             parameters = (list(allowed_schemas), list(_RESERVED), schema_name, schema_name)
             total = connection.execute(_RELATION_COUNT, parameters).fetchone()
             rows = connection.execute(_RELATIONS, (*parameters, limit, offset)).fetchall()
@@ -164,6 +164,7 @@ class PostgresIntrospector:
         password: str,
         schema_name: str,
         object_name: str,
+        catalog_role: str | None = None,
     ) -> RelationDetail | None:
         """Return one visible relation, or none when it is absent or hidden."""
         with self._session(
@@ -172,8 +173,8 @@ class PostgresIntrospector:
             database_name=database_name,
             username=username,
             password=password,
+            catalog_role=catalog_role,
         ) as connection:
-            _reject_unsafe_role(connection)
             found = connection.execute(_FIND_RELATION, (schema_name, object_name)).fetchone()
             if found is None:
                 return None
@@ -207,6 +208,7 @@ class PostgresIntrospector:
         database_name: str,
         username: str,
         password: str,
+        catalog_role: str | None,
     ) -> Iterator[psycopg.Connection]:
         timeout_ms = self._timeout_seconds * 1000
         try:
@@ -226,24 +228,15 @@ class PostgresIntrospector:
             _log_failure(exc)
             raise ConnectivityFailed from None
         try:
+            assert_restricted(connection, catalog_role=catalog_role)
             yield connection
+        except PrivilegeRejected:
+            raise
         except psycopg.Error as exc:
             _log_failure(exc)
             raise ConnectivityFailed from None
         finally:
             connection.close()
-
-
-def _reject_unsafe_role(connection: psycopg.Connection) -> None:
-    elevated = connection.execute(_ELEVATED_ROLE).fetchone()
-    if elevated is not None and bool(elevated[0]):
-        raise PrivilegeRejected
-    catalog = connection.execute(_CATALOG_SCHEMA_PRIVILEGE).fetchone()
-    if catalog is not None and bool(catalog[0]):
-        raise PrivilegeRejected
-    table = connection.execute(_CATALOG_TABLE_PRIVILEGE).fetchone()
-    if table is not None and bool(table[0]):
-        raise PrivilegeRejected
 
 
 def _relation(row: tuple[object, ...]) -> DiscoveredRelation:
@@ -407,34 +400,4 @@ _POSTGIS_TYPMODs = """
         FROM pg_catalog.pg_proc
         WHERE proname = 'postgis_typmod_type'
     )
-"""
-
-_ELEVATED_ROLE = """
-    SELECT EXISTS (
-        SELECT 1
-        FROM pg_catalog.pg_roles AS role
-        WHERE role.rolsuper
-          AND pg_catalog.pg_has_role(current_user, role.oid, 'MEMBER')
-    )
-"""
-
-_CATALOG_SCHEMA_PRIVILEGE = """
-    SELECT
-        pg_catalog.has_schema_privilege(namespace.oid, 'USAGE')
-        OR pg_catalog.has_schema_privilege(namespace.oid, 'CREATE')
-    FROM pg_catalog.pg_namespace AS namespace
-    WHERE namespace.nspname = 'ide_catalog'
-"""
-
-_CATALOG_TABLE_PRIVILEGE = """
-    SELECT
-        pg_catalog.has_table_privilege(relation.oid, 'SELECT')
-        OR pg_catalog.has_table_privilege(relation.oid, 'INSERT')
-        OR pg_catalog.has_table_privilege(relation.oid, 'UPDATE')
-        OR pg_catalog.has_table_privilege(relation.oid, 'DELETE')
-    FROM pg_catalog.pg_class AS relation
-    JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
-    WHERE namespace.nspname = 'ide_catalog'
-      AND relation.relname = 'data_source'
-      AND relation.relkind = 'r'
 """

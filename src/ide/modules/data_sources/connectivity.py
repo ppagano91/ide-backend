@@ -9,6 +9,8 @@ from dataclasses import dataclass
 
 import psycopg
 
+from ide.modules.data_sources.privileges import PrivilegeRejected, assert_restricted
+
 logger = logging.getLogger(__name__)
 
 _VERSION_QUERY = "SELECT current_setting('server_version')"
@@ -44,8 +46,9 @@ class PostgresConnectivity:
         database_name: str,
         username: str,
         password: str,
+        catalog_role: str | None = None,
     ) -> ConnectivityReport:
-        """Connect to the authorized IP, read version facts, and disconnect."""
+        """Connect to the authorized IP, reject an unsafe role, and disconnect."""
         timeout_ms = self._timeout_seconds * 1000
         try:
             connection = psycopg.connect(
@@ -64,8 +67,11 @@ class PostgresConnectivity:
             _log_failure(exc)
             raise ConnectivityFailed from None
         try:
+            assert_restricted(connection, catalog_role=catalog_role)
             version_row = connection.execute(_VERSION_QUERY).fetchone()
             postgis_row = connection.execute(_POSTGIS_QUERY).fetchone()
+        except PrivilegeRejected:
+            raise
         except psycopg.Error as exc:
             _log_failure(exc)
             raise ConnectivityFailed from None

@@ -99,6 +99,11 @@ class MemoryRepository:
         self.rows[resource.id] = resource
         return resource
 
+    def save_source(self, source: DataSource) -> DataSource:
+        source.updated_at = datetime.now(UTC)
+        self.sources[source.id] = source
+        return source
+
 
 class FakeSecrets:
     def resolve(self, reference: str | None) -> str:
@@ -278,9 +283,14 @@ def test_discovery_queries_do_not_write() -> None:
     source = (ROOT / "src" / "ide" / "modules" / "data_resources" / "introspection.py").read_text(
         encoding="utf-8"
     )
+    privileges = (ROOT / "src" / "ide" / "modules" / "data_sources" / "privileges.py").read_text(
+        encoding="utf-8"
+    )
     assert _WRITE_SQL.search(source) is None
+    assert _WRITE_SQL.search(privileges) is None
     assert "default_transaction_read_only=on" in source
     assert "ide_catalog" in source
+    assert "pg_read_all_data" in privileges
 
 
 def test_discovery_requires_authentication(api) -> None:
@@ -508,12 +518,14 @@ def test_discovery_failure_does_not_invent_a_resource(api) -> None:
     test_client, repository, introspector = api
     introspector.error = ConnectivityFailed()
     down = test_client.get("/api/v1/data-sources/1/schemas", headers=_auth(DISCOVER_ROLE))
-    introspector.error = PrivilegeRejected()
-    forbidden = test_client.get("/api/v1/data-sources/1/schemas", headers=_auth(DISCOVER_ROLE))
     assert down.status_code == 422
     assert down.json()["error"]["code"] == "connectivity_failed"
+    assert repository.sources[1].is_active is True
+    introspector.error = PrivilegeRejected()
+    forbidden = test_client.get("/api/v1/data-sources/1/schemas", headers=_auth(DISCOVER_ROLE))
     assert forbidden.status_code == 422
     assert forbidden.json()["error"]["code"] == "discovery_forbidden"
+    assert repository.sources[1].is_active is False
     assert repository.rows == {}
 
 
@@ -561,7 +573,7 @@ def test_internal_catalog_and_inactive_verification_do_not_connect(api) -> None:
     assert inactive.json()["error"]["code"] == "source_inactive"
     assert repository.rows[resource_id].last_checked_at == checked
     repository.sources[1] = _source(host="127.0.0.1", database_name="ide_test")
-    blocked = test_client.get("/api/v1/data-sources/1/schemas", headers=_auth(DISCOVER_ROLE))
-    assert blocked.status_code == 422
-    assert blocked.json()["error"]["code"] == "internal_catalog_forbidden"
-    assert introspector.calls == ["describe"]
+    discovered = test_client.get("/api/v1/data-sources/1/schemas", headers=_auth(DISCOVER_ROLE))
+    assert discovered.status_code == 200
+    assert discovered.json()["items"] == ["gis"]
+    assert introspector.calls == ["describe", "schemas"]

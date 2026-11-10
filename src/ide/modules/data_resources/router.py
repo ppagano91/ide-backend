@@ -55,11 +55,6 @@ _ERRORS = {
         "destination_not_allowed",
         "The database destination is not allowed.",
     ),
-    "internal_catalog_forbidden": (
-        422,
-        "internal_catalog_forbidden",
-        "The internal IDE database cannot be registered as a data source.",
-    ),
     "schema_not_allowed": (422, "schema_not_allowed", "The schema is not allowed."),
     "discovery_forbidden": (
         422,

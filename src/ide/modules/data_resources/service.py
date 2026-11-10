@@ -1,5 +1,6 @@
 """Use cases for discovering and registering external relations."""
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from sqlalchemy.exc import IntegrityError
@@ -72,17 +73,15 @@ class DataResourceService:
         if not self._schemas.allowed:
             return [], 0
         password = self._password(source)
-        try:
-            return self._introspector.list_schemas(
+        return self._discover(
+            source,
+            lambda: self._introspector.list_schemas(
                 **self._target(source, password),
                 allowed_schemas=self._schemas.allowed,
                 limit=limit,
                 offset=offset,
-            )
-        except ConnectivityFailed as exc:
-            raise DataResourceRejected("connectivity_failed") from exc
-        except PrivilegeRejected as exc:
-            raise DataResourceRejected("discovery_forbidden") from exc
+            ),
+        )
 
     def list_discovered(
         self,
@@ -98,18 +97,16 @@ class DataResourceService:
         if not self._schemas.allowed:
             return [], 0
         password = self._password(source)
-        try:
-            return self._introspector.list_relations(
+        return self._discover(
+            source,
+            lambda: self._introspector.list_relations(
                 **self._target(source, password),
                 allowed_schemas=self._schemas.allowed,
                 schema_name=schema_name,
                 limit=limit,
                 offset=offset,
-            )
-        except ConnectivityFailed as exc:
-            raise DataResourceRejected("connectivity_failed") from exc
-        except PrivilegeRejected as exc:
-            raise DataResourceRejected("discovery_forbidden") from exc
+            ),
+        )
 
     def describe(self, source_id: int, schema_name: str, object_name: str) -> RelationDetail:
         source = self._active_source(source_id)
@@ -176,16 +173,14 @@ class DataResourceService:
         self, source: DataSource, schema_name: str, object_name: str
     ) -> RelationDetail | None:
         password = self._password(source)
-        try:
-            return self._introspector.describe(
+        return self._discover(
+            source,
+            lambda: self._introspector.describe(
                 **self._target(source, password),
                 schema_name=schema_name,
                 object_name=object_name,
-            )
-        except ConnectivityFailed as exc:
-            raise DataResourceRejected("connectivity_failed") from exc
-        except PrivilegeRejected as exc:
-            raise DataResourceRejected("discovery_forbidden") from exc
+            ),
+        )
 
     def _active_source(self, source_id: int) -> DataSource:
         source = self._repository.get_source(source_id)
@@ -197,8 +192,6 @@ class DataResourceService:
             canonical = self._policy.authorize(source.host, source.port)
         except DestinationNotAllowed as exc:
             raise DataResourceRejected("destination_not_allowed") from exc
-        if self._catalog.matches(canonical, source.port, source.database_name):
-            raise DataResourceRejected("internal_catalog_forbidden")
         if canonical != source.host:
             raise DataResourceRejected("destination_not_allowed")
         return source
@@ -222,7 +215,23 @@ class DataResourceService:
             "database_name": source.database_name,
             "username": source.username,
             "password": password,
+            "catalog_role": self._catalog.role_name,
         }
+
+    def _discover[T](self, source: DataSource, action: Callable[[], T]) -> T:
+        try:
+            return action()
+        except ConnectivityFailed as exc:
+            raise DataResourceRejected("connectivity_failed") from exc
+        except PrivilegeRejected as exc:
+            self._deactivate(source)
+            raise DataResourceRejected("discovery_forbidden") from exc
+
+    def _deactivate(self, source: DataSource) -> None:
+        if not source.is_active:
+            return
+        source.is_active = False
+        self._repository.save_source(source)
 
     def _require_resource(self, resource_id: int) -> DataResource:
         resource = self._repository.get(resource_id)

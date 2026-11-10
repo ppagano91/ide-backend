@@ -18,6 +18,7 @@ from ide.modules.data_sources.destinations import (
     same_database_server,
 )
 from ide.modules.data_sources.models import DataSource
+from ide.modules.data_sources.privileges import PrivilegeRejected
 from ide.modules.data_sources.repository import DataSourceRepository
 from ide.modules.data_sources.schemas import (
     DataSourceCreate,
@@ -41,11 +42,12 @@ class DataSourceRejected(Exception):
 
 @dataclass(frozen=True, slots=True)
 class InternalCatalog:
-    """Identity of the IDE database, which cannot be registered as a source."""
+    """Identity of the IDE database and the role that administers its catalog."""
 
     host: str
     port: int
     database_name: str
+    role_name: str | None = None
 
     @classmethod
     def from_url(cls, database_url: str) -> InternalCatalog:
@@ -54,6 +56,7 @@ class InternalCatalog:
             host=parts.hostname or "",
             port=parts.port or 5432,
             database_name=parts.path.rsplit("/", 1)[-1],
+            role_name=parts.username or None,
         )
 
     def matches(self, host: str, port: int, database_name: str) -> bool:
@@ -88,14 +91,19 @@ class DataSourceService:
         return self._require(source_id)
 
     def create(self, data: DataSourceCreate) -> DataSource:
-        host = self._authorize(data.host, data.port, data.database_name)
+        database_name = data.database_name.strip()
+        username = data.username.strip()
+        reference = _reference(data.credential_reference)
+        host = self._destination(data.host, data.port)
+        if self._catalog.matches(host, data.port, database_name):
+            self._prove(host, data.port, database_name, username, reference)
         source = DataSource(
             name=data.name.strip(),
             host=host,
             port=data.port,
-            database_name=data.database_name.strip(),
-            username=data.username.strip(),
-            credential_reference=_reference(data.credential_reference),
+            database_name=database_name,
+            username=username,
+            credential_reference=reference,
             is_active=False,
         )
         return self._add(source)
@@ -107,13 +115,24 @@ class DataSourceService:
         port = int(changes.get("port", source.port))
         database_name = str(changes.get("database_name", source.database_name))
         if "host" in changes or "port" in changes or "database_name" in changes:
-            host = self._authorize(host, port, database_name)
+            host = self._destination(host, port)
             changes["host"] = host
         if "credential_reference" in changes:
             changes["credential_reference"] = _reference(changes["credential_reference"])
         for field in ("name", "database_name", "username"):
             if field in changes and isinstance(changes[field], str):
                 changes[field] = changes[field].strip()
+        database_name = str(changes.get("database_name", database_name))
+        if _CONNECTION_FIELDS.intersection(changes) and self._catalog.matches(
+            host, port, database_name
+        ):
+            self._prove(
+                host,
+                port,
+                database_name,
+                str(changes.get("username", source.username)),
+                changes.get("credential_reference", source.credential_reference),
+            )
         if _CONNECTION_FIELDS.intersection(changes) and source.is_active:
             source.is_active = False
         for field, value in changes.items():
@@ -125,14 +144,14 @@ class DataSourceService:
 
     def verify(self, source_id: int) -> ConnectivityReport:
         source = self._require(source_id)
-        self._authorize(source.host, source.port, source.database_name)
-        return self._check(source)
+        self._destination(source.host, source.port)
+        return self._check(source, deactivate=True)
 
     def set_active(self, source_id: int, *, is_active: bool) -> DataSource:
         source = self._require(source_id)
         if is_active:
-            self._authorize(source.host, source.port, source.database_name)
-            self._check(source)
+            self._destination(source.host, source.port)
+            self._check(source, deactivate=True)
         source.is_active = is_active
         return self._repository.save(source)
 
@@ -145,16 +164,32 @@ class DataSourceService:
         except IntegrityError as exc:
             raise DataSourceRejected("source_in_use") from exc
 
-    def _authorize(self, host: str, port: int, database_name: str) -> str:
+    def _destination(self, host: str, port: int) -> str:
         try:
-            canonical = self._policy.authorize(host, port)
+            return self._policy.authorize(host, port)
         except DestinationNotAllowed as exc:
             raise DataSourceRejected("destination_not_allowed") from exc
-        if self._catalog.matches(canonical, port, database_name):
-            raise DataSourceRejected("internal_catalog_forbidden")
-        return canonical
 
-    def _check(self, source: DataSource) -> ConnectivityReport:
+    def _prove(
+        self,
+        host: str,
+        port: int,
+        database_name: str,
+        username: str,
+        credential_reference: str | None,
+    ) -> None:
+        source = DataSource(
+            name="privilege-check",
+            host=host,
+            port=port,
+            database_name=database_name,
+            username=username,
+            credential_reference=credential_reference,
+            is_active=False,
+        )
+        self._check(source, deactivate=False)
+
+    def _check(self, source: DataSource, *, deactivate: bool) -> ConnectivityReport:
         try:
             password = self._secrets.resolve(source.credential_reference)
         except CredentialUnavailable as exc:
@@ -166,7 +201,13 @@ class DataSourceService:
                 database_name=source.database_name,
                 username=source.username,
                 password=password,
+                catalog_role=self._catalog.role_name,
             )
+        except PrivilegeRejected as exc:
+            if deactivate and source.is_active:
+                source.is_active = False
+                self._repository.save(source)
+            raise DataSourceRejected("catalog_role_forbidden") from exc
         except ConnectivityFailed as exc:
             raise DataSourceRejected("connectivity_failed") from exc
 

@@ -36,10 +36,10 @@ _ERRORS = {
         "destination_not_allowed",
         "The database destination is not allowed.",
     ),
-    "internal_catalog_forbidden": (
+    "catalog_role_forbidden": (
         422,
-        "internal_catalog_forbidden",
-        "The internal IDE database cannot be registered as a data source.",
+        "catalog_role_forbidden",
+        "The database role can access the internal catalog or is not restricted.",
     ),
     "credential_unavailable": (
         409,

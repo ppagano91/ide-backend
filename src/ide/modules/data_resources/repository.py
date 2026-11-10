@@ -62,6 +62,11 @@ class DataResourceRepository:
         self._session.refresh(resource)
         return resource
 
+    def save_source(self, source: DataSource) -> DataSource:
+        self._commit()
+        self._session.refresh(source)
+        return source
+
     def _commit(self) -> None:
         try:
             self._session.commit()
