@@ -17,7 +17,6 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from ide.modules.data_resources.introspection import PostgresIntrospector, PrivilegeRejected
-from ide.modules.data_resources.policy import SchemaPolicy
 from ide.modules.data_resources.repository import DataResourceRepository
 from ide.modules.data_resources.schemas import DataResourceCreate
 from ide.modules.data_resources.service import DataResourceRejected, DataResourceService
@@ -84,6 +83,16 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
                     },
                 ).scalar_one()
             )
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO ide_catalog.data_source_schema
+                        (source_id, schema_name, is_enabled)
+                    VALUES (:source_id, 'gis', true)
+                    """
+                ),
+                {"source_id": source_id},
+            )
 
         service, repository = _service(target_engine, source)
         schemas, schema_total = service.list_schemas(source_id, limit=50, offset=0)
@@ -127,6 +136,16 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
             connection.execute(text(f"GRANT USAGE ON SCHEMA later TO {READER_ROLE}"))
             connection.execute(text(f"GRANT SELECT ON later.markers TO {READER_ROLE}"))
             connection.execute(text(f"GRANT SELECT ON gis.buildings TO {READER_ROLE}"))
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO ide_catalog.data_source_schema
+                        (source_id, schema_name, is_enabled)
+                    VALUES (:source_id, 'later', true)
+                    """
+                ),
+                {"source_id": source_id},
+            )
         schemas_after, _total = service.list_schemas(source_id, limit=50, offset=0)
         assert schemas_after == ["gis", "later"]
         relations_after, _relation_total = service.list_discovered(
@@ -213,7 +232,6 @@ def _service(
     service = DataResourceService(
         repository,
         DestinationPolicy.from_entries(("127.0.0.1:5432", "127.0.0.1:1")),
-        SchemaPolicy.from_entries(("gis", "later")),
         EnvSecretResolver(),
         PostgresIntrospector(timeout_seconds=5, sslmode="disable"),
         InternalCatalog.from_url(rendered),

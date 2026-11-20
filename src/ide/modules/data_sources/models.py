@@ -8,6 +8,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    ForeignKey,
     Identity,
     Integer,
     String,
@@ -18,7 +19,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from ide.core.database import Base, in_catalog
+from ide.core.database import CATALOG_SCHEMA, Base, in_catalog
 from ide.core.timestamps import TimestampMixin
 
 if TYPE_CHECKING:
@@ -58,3 +59,36 @@ class DataSource(TimestampMixin, Base):
     )
 
     resources: Mapped[list[DataResource]] = relationship(back_populates="source")
+    schemas: Mapped[list[DataSourceSchema]] = relationship(back_populates="source")
+
+
+class DataSourceSchema(TimestampMixin, Base):
+    """One schema a source is allowed to discover. Rows start disabled.
+
+    Enabling a name does not grant privileges in PostgreSQL. Reserved schemas
+    are rejected before a row is stored.
+    """
+
+    __tablename__ = "data_source_schema"
+    __table_args__ = in_catalog(
+        UniqueConstraint("source_id", "schema_name", name="uq_data_source_schema_name"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    source_id: Mapped[int] = mapped_column(
+        ForeignKey(
+            f"{CATALOG_SCHEMA}.data_source.id",
+            name="fk_data_source_schema_source_id",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+    )
+    schema_name: Mapped[str] = mapped_column(String(63), nullable=False)
+    is_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+    )
+
+    source: Mapped[DataSource] = relationship(back_populates="schemas")

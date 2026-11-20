@@ -13,12 +13,18 @@ from ide.modules.data_resources.introspection import (
     RelationDetail,
 )
 from ide.modules.data_resources.models import DataResource
-from ide.modules.data_resources.policy import SchemaNotAllowed, SchemaPolicy
+from ide.modules.data_resources.policy import IDENTIFIER, schema_is_reserved
 from ide.modules.data_resources.repository import DataResourceRepository
 from ide.modules.data_resources.schemas import DataResourceCreate
 from ide.modules.data_sources.destinations import DestinationNotAllowed, DestinationPolicy
 from ide.modules.data_sources.models import DataSource
-from ide.modules.data_sources.secrets import CredentialUnavailable, EnvSecretResolver
+from ide.modules.data_sources.secrets import (
+    CompositeSecretStore,
+    CredentialUnavailable,
+    EnvSecretResolver,
+    MasterKeyInvalid,
+    MasterKeyUnavailable,
+)
 from ide.modules.data_sources.service import InternalCatalog
 from ide.modules.states import ValidationStatus
 
@@ -38,14 +44,12 @@ class DataResourceService:
         self,
         repository: DataResourceRepository,
         policy: DestinationPolicy,
-        schemas: SchemaPolicy,
-        secrets: EnvSecretResolver,
+        secrets: EnvSecretResolver | CompositeSecretStore,
         introspector: PostgresIntrospector,
         catalog: InternalCatalog,
     ) -> None:
         self._repository = repository
         self._policy = policy
-        self._schemas = schemas
         self._secrets = secrets
         self._introspector = introspector
         self._catalog = catalog
@@ -70,14 +74,15 @@ class DataResourceService:
         offset: int,
     ) -> tuple[list[str], int]:
         source = self._active_source(source_id)
-        if not self._schemas.allowed:
+        allowed = self._enabled(source.id)
+        if not allowed:
             return [], 0
         password = self._password(source)
         return self._discover(
             source,
             lambda: self._introspector.list_schemas(
                 **self._target(source, password),
-                allowed_schemas=self._schemas.allowed,
+                allowed_schemas=allowed,
                 limit=limit,
                 offset=offset,
             ),
@@ -92,16 +97,17 @@ class DataResourceService:
         offset: int,
     ) -> tuple[list[DiscoveredRelation], int]:
         source = self._active_source(source_id)
+        allowed = self._enabled(source.id)
         if schema_name is not None:
-            self._schema(schema_name)
-        if not self._schemas.allowed:
+            self._schema(source.id, schema_name, allowed)
+        if not allowed:
             return [], 0
         password = self._password(source)
         return self._discover(
             source,
             lambda: self._introspector.list_relations(
                 **self._target(source, password),
-                allowed_schemas=self._schemas.allowed,
+                allowed_schemas=allowed,
                 schema_name=schema_name,
                 limit=limit,
                 offset=offset,
@@ -110,7 +116,7 @@ class DataResourceService:
 
     def describe(self, source_id: int, schema_name: str, object_name: str) -> RelationDetail:
         source = self._active_source(source_id)
-        self._schema(schema_name)
+        self._schema(source.id, schema_name, self._enabled(source.id))
         detail = self._lookup(source, schema_name, object_name)
         if detail is None:
             raise DataResourceRejected("object_not_found")
@@ -118,7 +124,7 @@ class DataResourceService:
 
     def register(self, data: DataResourceCreate) -> DataResource:
         source = self._active_source(data.source_id)
-        self._schema(data.schema_name)
+        self._schema(source.id, data.schema_name, self._enabled(source.id))
         if (
             self._repository.find_identity(source.id, data.schema_name, data.object_name)
             is not None
@@ -146,7 +152,7 @@ class DataResourceService:
     def verify(self, resource_id: int) -> tuple[DataResource, str]:
         resource = self._require_resource(resource_id)
         source = self._active_source(resource.source_id)
-        self._schema(resource.schema_name)
+        self._schema(source.id, resource.schema_name, self._enabled(source.id))
         try:
             detail = self._lookup(source, resource.schema_name, resource.object_name)
         except DataResourceRejected as exc:
@@ -196,15 +202,21 @@ class DataResourceService:
             raise DataResourceRejected("destination_not_allowed")
         return source
 
-    def _schema(self, name: str) -> None:
-        try:
-            self._schemas.authorize(name)
-        except SchemaNotAllowed as exc:
-            raise DataResourceRejected("schema_not_allowed") from exc
+    def _enabled(self, source_id: int) -> tuple[str, ...]:
+        return tuple(self._repository.enabled_schema_names(source_id))
+
+    def _schema(self, source_id: int, name: str, allowed: tuple[str, ...]) -> None:
+        del source_id
+        if IDENTIFIER.fullmatch(name) is None or schema_is_reserved(name) or name not in allowed:
+            raise DataResourceRejected("schema_not_allowed")
 
     def _password(self, source: DataSource) -> str:
         try:
             return self._secrets.resolve(source.credential_reference)
+        except MasterKeyInvalid as exc:
+            raise DataResourceRejected("master_key_invalid") from exc
+        except MasterKeyUnavailable as exc:
+            raise DataResourceRejected("master_key_unavailable") from exc
         except CredentialUnavailable as exc:
             raise DataResourceRejected("credential_unavailable") from exc
 

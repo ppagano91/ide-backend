@@ -2,8 +2,8 @@
 
 The default test run skips this module. Set IDE_CATALOG_TEST_USE_APP_DATABASE=1
 to run it against the application's configured database. The tests then require
-a local database named ``ide``, revision ``0002_catalog_schema``, the eight
-catalog tables in ``ide_catalog``, and no unrelated tables there.
+a local database named ``ide``, revision ``0003_source_schemas``, the catalog
+tables in ``ide_catalog``, and no unrelated tables there.
 Every write is rolled back.
 """
 
@@ -32,6 +32,7 @@ CATALOG_TABLES = {
     "dataset_publication",
     "geonetwork_instance",
     "geoserver_instance",
+    "data_source_schema",
 }
 
 
@@ -85,9 +86,9 @@ def connection() -> Iterator[Connection]:
     if unexpected or not CATALOG_TABLES.issubset(tables) or public_catalog:
         engine.dispose()
         pytest.skip("The local database does not contain only the catalog schema.")
-    if revision != ["0002_catalog_schema"]:
+    if revision != ["0003_source_schemas"]:
         engine.dispose()
-        pytest.skip("The local database is not at revision 0002_catalog_schema.")
+        pytest.skip("The local database is not at revision 0003_source_schemas.")
 
     with engine.connect() as db_connection:
         transaction = db_connection.begin()

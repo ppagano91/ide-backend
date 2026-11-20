@@ -78,7 +78,8 @@ def test_catalog_move_preserves_rows_and_blocks_an_unprivileged_role() -> None:
                 set(CATALOG_TABLES) | {"alembic_version"}
             )
             assert set(CATALOG_TABLES).issubset(_tables(connection, "ide_catalog"))
-            assert _revision(connection) == "0002_catalog_schema"
+            assert _revision(connection) == "0003_source_schemas"
+            assert "data_source_schema" in _tables(connection, "ide_catalog")
             assert _identity_sequences(connection) == {"ide_catalog"}
             assert _scalar(connection, "select name from gis.parcels") == "untouched"
             assert _scalar(connection, "select name from public.geo_roads") == "untouched"
@@ -98,7 +99,8 @@ def test_catalog_move_preserves_rows_and_blocks_an_unprivileged_role() -> None:
         _alembic(target, "upgrade", "head")
         with target_engine.begin() as connection:
             assert _snapshot(connection, "ide_catalog") == before
-            assert _revision(connection) == "0002_catalog_schema"
+            assert _revision(connection) == "0003_source_schemas"
+            assert "data_source_schema" in _tables(connection, "ide_catalog")
     finally:
         if target_engine is not None:
             target_engine.dispose()

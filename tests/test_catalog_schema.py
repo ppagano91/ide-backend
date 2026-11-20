@@ -29,6 +29,7 @@ EXPECTED_TABLES = {
     "dataset_publication",
     "geonetwork_instance",
     "geoserver_instance",
+    "data_source_schema",
 }
 
 
@@ -50,27 +51,35 @@ def test_foreign_keys_restrict_deletion() -> None:
         foreign_key for table in Base.metadata.tables.values() for foreign_key in table.foreign_keys
     ]
     assert foreign_keys
-    assert {foreign_key.ondelete for foreign_key in foreign_keys} == {"RESTRICT"}
+    deletes = {foreign_key.parent.table.name: foreign_key.ondelete for foreign_key in foreign_keys}
+    assert deletes["data_source_schema"] == "CASCADE"
+    assert {
+        ondelete for table_name, ondelete in deletes.items() if table_name != "data_source_schema"
+    } == {"RESTRICT"}
     assert {foreign_key.column.table.schema for foreign_key in foreign_keys} == {CATALOG_SCHEMA}
 
 
 def test_expected_constraints_and_indexes_are_named() -> None:
-    migration = (ROOT / "migrations" / "versions" / "0001_internal_catalog.py").read_text(
+    initial = (ROOT / "migrations" / "versions" / "0001_internal_catalog.py").read_text(
         encoding="utf-8"
     )
-    upgrade_source, downgrade_source = migration.split("def downgrade", maxsplit=1)
+    upgrade_source, downgrade_source = initial.split("def downgrade", maxsplit=1)
     assert "op.drop_table" not in upgrade_source
-    assert "CASCADE" not in migration
+    assert "CASCADE" not in initial
     assert "op.drop_table" in downgrade_source
+    migrations = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted((ROOT / "migrations" / "versions").glob("*.py"))
+    )
 
     for table in Base.metadata.tables.values():
         for constraint in table.constraints:
             if isinstance(constraint, (CheckConstraint, UniqueConstraint, ForeignKeyConstraint)):
                 assert constraint.name is not None
-                assert constraint.name in migration
+                assert constraint.name in migrations
         for index in table.indexes:
             assert index.name is not None
-            assert index.name in migration
+            assert index.name in migrations
 
 
 def test_partial_unique_indexes_allow_one_primary_row() -> None:

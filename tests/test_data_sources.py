@@ -7,6 +7,7 @@ import httpx
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy.exc import IntegrityError
 
 from ide.main import create_app
@@ -17,11 +18,17 @@ from ide.modules.data_sources.connectivity import (
     PostgresConnectivity,
 )
 from ide.modules.data_sources.destinations import DestinationNotAllowed, DestinationPolicy
-from ide.modules.data_sources.models import DataSource
+from ide.modules.data_sources.models import DataSource, DataSourceSchema
 from ide.modules.data_sources.privileges import PrivilegeRejected, search_path_includes_catalog
 from ide.modules.data_sources.router import get_data_source_service
-from ide.modules.data_sources.secrets import CredentialUnavailable
-from ide.modules.data_sources.service import DataSourceService, InternalCatalog
+from ide.modules.data_sources.schemas import DataSourceCreate
+from ide.modules.data_sources.secrets import (
+    CompositeSecretStore,
+    CredentialUnavailable,
+    EnvSecretResolver,
+    LocalEncryptedStore,
+)
+from ide.modules.data_sources.service import DataSourceRejected, DataSourceService, InternalCatalog
 from test_auth import JWK_A, _claims, _settings, _token
 
 ALLOWED = "203.0.113.10:5432,203.0.113.11:5432,127.0.0.1:5432"
@@ -31,8 +38,10 @@ SECRET = "super-secret-value"
 class MemoryRepository:
     def __init__(self) -> None:
         self.rows: dict[int, DataSource] = {}
+        self.schemas: dict[tuple[int, str], DataSourceSchema] = {}
         self.resource_counts: dict[int, int] = {}
         self._next = 1
+        self._schema_next = 1
 
     def list_sources(self, *, limit: int, offset: int) -> tuple[list[DataSource], int]:
         ordered = [self.rows[key] for key in sorted(self.rows)]
@@ -65,11 +74,60 @@ class MemoryRepository:
     def count_resources(self, source_id: int) -> int:
         return self.resource_counts.get(source_id, 0)
 
+    def list_schemas(self, source_id: int) -> list[DataSourceSchema]:
+        return [
+            row
+            for (owner, _name), row in sorted(self.schemas.items(), key=lambda item: item[0][1])
+            if owner == source_id
+        ]
+
+    def upsert_schema(
+        self,
+        source_id: int,
+        schema_name: str,
+        *,
+        is_enabled: bool,
+    ) -> DataSourceSchema:
+        key = (source_id, schema_name)
+        row = self.schemas.get(key)
+        now = datetime.now(UTC)
+        if row is None:
+            row = DataSourceSchema(
+                source_id=source_id,
+                schema_name=schema_name,
+                is_enabled=is_enabled,
+            )
+            row.id = self._schema_next
+            row.created_at = now
+            self._schema_next += 1
+            self.schemas[key] = row
+        else:
+            row.is_enabled = is_enabled
+        row.updated_at = now
+        return row
+
+    def delete_schema(self, source_id: int, schema_name: str) -> bool:
+        return self.schemas.pop((source_id, schema_name), None) is not None
+
 
 class FakeSecrets:
     def resolve(self, reference: str | None) -> str:
         if reference == "env:POSTGIS_PASSWORD":
             return SECRET
+        raise CredentialUnavailable
+
+    def put(self, secret: str) -> str:
+        del secret
+        raise CredentialUnavailable
+
+    def replace(self, reference: str, secret: str) -> str:
+        del reference, secret
+        raise CredentialUnavailable
+
+    def delete(self, reference: str | None) -> None:
+        del reference
+
+    def ensure_writable(self) -> None:
         raise CredentialUnavailable
 
 
@@ -111,11 +169,15 @@ def _body(**overrides: object) -> dict[str, object]:
 
 
 @pytest.fixture
-def api() -> Iterator[tuple[TestClient, MemoryRepository, FakeProbe]]:
+def api(tmp_path, monkeypatch) -> Iterator[tuple[TestClient, MemoryRepository, FakeProbe]]:
+    monkeypatch.setenv("POSTGIS_PASSWORD", SECRET)
     settings = _settings(data_source_allowed_targets=ALLOWED)
     application = create_app(settings)
     repository = MemoryRepository()
     probe = FakeProbe()
+    store = CompositeSecretStore(LocalEncryptedStore(tmp_path, bytes(range(32))))
+    repository.secrets = store  # type: ignore[attr-defined]
+    repository.secret_dir = tmp_path  # type: ignore[attr-defined]
     application.state.jwks_client = JwksClient(
         "https://idp.example/realms/ide/protocol/openid-connect/certs",
         timeout_seconds=1,
@@ -125,7 +187,7 @@ def api() -> Iterator[tuple[TestClient, MemoryRepository, FakeProbe]]:
     service = DataSourceService(
         repository,  # type: ignore[arg-type]
         DestinationPolicy.from_entries(settings.data_source_allowed_targets),
-        FakeSecrets(),  # type: ignore[arg-type]
+        store,  # type: ignore[arg-type]
         probe,  # type: ignore[arg-type]
         InternalCatalog.from_url(settings.database_url.get_secret_value()),
     )
@@ -261,15 +323,25 @@ def test_rejects_unauthorized_and_internal_destinations(api) -> None:
     assert [call["database_name"] for call in probe.calls] == ["ide_test", "ide_test"]
 
 
-def test_password_is_not_an_input_or_output(api) -> None:
-    test_client, _repository, _probe = api
-    response = test_client.post(
-        "/api/v1/data-sources",
-        json=_body(password=SECRET),
-        headers=_auth(),
-    )
-    assert response.status_code == 422
+def test_password_is_stored_and_absent_from_the_response(api, caplog) -> None:
+    test_client, repository, probe = api
+    with caplog.at_level("DEBUG"):
+        response = test_client.post(
+            "/api/v1/data-sources",
+            json=_body(password=SECRET, credential_reference=None),
+            headers=_auth(),
+        )
+    assert response.status_code == 201
+    body = response.json()
+    assert body["is_active"] is False
+    assert body["credential_reference"].startswith("local:")
+    assert "password" not in body
     assert SECRET not in response.text
+    assert SECRET not in caplog.text
+    assert repository.secrets.resolve(body["credential_reference"]) == SECRET
+    assert probe.calls == []
+    restarted = LocalEncryptedStore(repository.secret_dir, bytes(range(32)))
+    assert restarted.resolve(body["credential_reference"]) == SECRET
 
 
 def test_verify_and_activation_are_explicit(api) -> None:
@@ -509,3 +581,140 @@ def test_connectivity_probe_is_read_only_and_does_not_log_the_password(
     assert "SENTINEL-DB-FAILURE" not in caplog.text
     assert SECRET not in caplog.text
     assert "OperationalError" in caplog.text
+
+
+def test_replacing_a_credential_disables_the_source_and_removes_the_old_secret(api) -> None:
+    test_client, repository, _probe = api
+    headers = _auth()
+    created = test_client.post(
+        "/api/v1/data-sources",
+        json=_body(password=SECRET, credential_reference=None),
+        headers=headers,
+    ).json()
+    source_id = created["id"]
+    repository.rows[source_id].is_active = True
+    previous = created["credential_reference"]
+    replacement = "replacement-secret"
+    response = test_client.post(
+        f"/api/v1/data-sources/{source_id}/credential",
+        json={"password": replacement},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["is_active"] is False
+    assert body["credential_reference"] != previous
+    assert replacement not in response.text
+    assert repository.secrets.resolve(body["credential_reference"]) == replacement
+    with pytest.raises(CredentialUnavailable):
+        repository.secrets.resolve(previous)
+
+
+def test_a_failed_registration_does_not_keep_the_secret(api) -> None:
+    test_client, repository, _probe = api
+    headers = _auth()
+    payload = _body(password=SECRET, credential_reference=None)
+    created = test_client.post("/api/v1/data-sources", json=payload, headers=headers)
+    assert created.status_code == 201
+    rejected = test_client.post("/api/v1/data-sources", json=payload, headers=headers)
+    assert rejected.status_code == 409
+    assert SECRET not in rejected.text
+    assert len(list(repository.secret_dir.glob("*.bin"))) == 1
+
+
+def test_reserved_schemas_are_rejected_and_sources_stay_isolated(api) -> None:
+    test_client, repository, _probe = api
+    headers = _auth()
+    first = test_client.post("/api/v1/data-sources", json=_body(name="one"), headers=headers).json()
+    second = test_client.post(
+        "/api/v1/data-sources",
+        json=_body(name="two"),
+        headers=headers,
+    ).json()
+    reserved = test_client.put(
+        f"/api/v1/data-sources/{first['id']}/authorized-schemas/ide_catalog",
+        json={"is_enabled": True},
+        headers=headers,
+    )
+    assert reserved.status_code == 422
+    assert reserved.json()["error"]["code"] == "schema_not_allowed"
+    enabled = test_client.put(
+        f"/api/v1/data-sources/{first['id']}/authorized-schemas/gis",
+        json={"is_enabled": True},
+        headers=headers,
+    )
+    assert enabled.status_code == 200
+    assert enabled.json() == {"schema_name": "gis", "is_enabled": True}
+    other = test_client.put(
+        f"/api/v1/data-sources/{second['id']}/authorized-schemas/cultura",
+        json={"is_enabled": False},
+        headers=headers,
+    )
+    assert other.status_code == 200
+    listed = test_client.get(
+        f"/api/v1/data-sources/{first['id']}/authorized-schemas",
+        headers=headers,
+    )
+    assert listed.json()["items"] == [{"schema_name": "gis", "is_enabled": True}]
+    removed = test_client.delete(
+        f"/api/v1/data-sources/{first['id']}/authorized-schemas/gis",
+        headers=headers,
+    )
+    assert removed.status_code == 204
+    assert repository.list_schemas(first["id"]) == []
+    assert [row.schema_name for row in repository.list_schemas(second["id"])] == ["cultura"]
+
+
+def test_registration_with_a_password_requires_a_configured_store() -> None:
+    service = DataSourceService(
+        MemoryRepository(),  # type: ignore[arg-type]
+        DestinationPolicy.from_entries(("203.0.113.10:5432",)),
+        EnvSecretResolver(),
+        FakeProbe(),  # type: ignore[arg-type]
+        InternalCatalog("127.0.0.1", 5432, "ide", "postgres"),
+    )
+    with pytest.raises(DataSourceRejected) as rejected:
+        service.create(
+            DataSourceCreate(
+                name="cadastre",
+                host="203.0.113.10",
+                port=5432,
+                database_name="geo",
+                username="reader",
+                password=SecretStr(SECRET),
+            )
+        )
+    assert rejected.value.code == "master_key_unavailable"
+
+
+def test_verify_reports_when_the_master_key_cannot_open_the_secret(tmp_path) -> None:
+    repository = MemoryRepository()
+    service = DataSourceService(
+        repository,  # type: ignore[arg-type]
+        DestinationPolicy.from_entries(("203.0.113.10:5432",)),
+        CompositeSecretStore(LocalEncryptedStore(tmp_path, bytes(range(32)))),
+        FakeProbe(),  # type: ignore[arg-type]
+        InternalCatalog("127.0.0.1", 5432, "ide", "postgres"),
+    )
+    created = service.create(
+        DataSourceCreate(
+            name="cadastre",
+            host="203.0.113.10",
+            port=5432,
+            database_name="geo",
+            username="reader",
+            password=SecretStr(SECRET),
+        )
+    )
+    probe = FakeProbe()
+    wrong = DataSourceService(
+        repository,  # type: ignore[arg-type]
+        DestinationPolicy.from_entries(("203.0.113.10:5432",)),
+        CompositeSecretStore(LocalEncryptedStore(tmp_path, bytes(range(1, 33)))),
+        probe,  # type: ignore[arg-type]
+        InternalCatalog("127.0.0.1", 5432, "ide", "postgres"),
+    )
+    with pytest.raises(DataSourceRejected) as rejected:
+        wrong.verify(created.id)
+    assert rejected.value.code == "master_key_invalid"
+    assert probe.calls == []

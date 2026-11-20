@@ -11,7 +11,6 @@ from ide.core.exceptions import IdeError
 from ide.modules.auth.dependencies import require_permission
 from ide.modules.auth.identity import AuthenticatedUser, Permission
 from ide.modules.data_resources.introspection import PostgresIntrospector
-from ide.modules.data_resources.policy import SchemaPolicy
 from ide.modules.data_resources.repository import DataResourceRepository
 from ide.modules.data_resources.schemas import (
     ColumnResponse,
@@ -29,7 +28,7 @@ from ide.modules.data_resources.schemas import (
 )
 from ide.modules.data_resources.service import DataResourceRejected, DataResourceService
 from ide.modules.data_sources.destinations import DestinationPolicy
-from ide.modules.data_sources.secrets import EnvSecretResolver
+from ide.modules.data_sources.secrets import build_secret_store
 from ide.modules.data_sources.service import InternalCatalog
 
 _NAME = r"^[a-z_][a-z0-9_]{0,62}$"
@@ -49,6 +48,16 @@ _ERRORS = {
         409,
         "credential_unavailable",
         "The credential reference cannot be resolved.",
+    ),
+    "master_key_unavailable": (
+        409,
+        "master_key_unavailable",
+        "The local secret store is not configured.",
+    ),
+    "master_key_invalid": (
+        409,
+        "master_key_invalid",
+        "The local secret cannot be opened.",
     ),
     "destination_not_allowed": (
         422,
@@ -74,8 +83,12 @@ def get_data_resource_service(
     return DataResourceService(
         repository=DataResourceRepository(session),
         policy=DestinationPolicy.from_entries(settings.data_source_allowed_targets),
-        schemas=SchemaPolicy.from_entries(settings.data_resource_allowed_schemas),
-        secrets=EnvSecretResolver(),
+        secrets=build_secret_store(
+            None
+            if settings.secret_master_key is None
+            else settings.secret_master_key.get_secret_value(),
+            settings.secret_store_dir,
+        ),
         introspector=PostgresIntrospector(
             timeout_seconds=settings.data_source_connect_timeout_seconds,
             sslmode=settings.data_source_sslmode,

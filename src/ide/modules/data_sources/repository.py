@@ -4,7 +4,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ide.modules.registry import DataResource, DataSource
+from ide.modules.registry import DataResource, DataSource, DataSourceSchema
 
 
 class DataSourceRepository:
@@ -37,6 +37,53 @@ class DataSourceRepository:
     def delete(self, source: DataSource) -> None:
         self._session.delete(source)
         self._commit()
+
+    def list_schemas(self, source_id: int) -> list[DataSourceSchema]:
+        rows = self._session.scalars(
+            select(DataSourceSchema)
+            .where(DataSourceSchema.source_id == source_id)
+            .order_by(DataSourceSchema.schema_name)
+        ).all()
+        return list(rows)
+
+    def upsert_schema(
+        self,
+        source_id: int,
+        schema_name: str,
+        *,
+        is_enabled: bool,
+    ) -> DataSourceSchema:
+        row = self._session.scalar(
+            select(DataSourceSchema).where(
+                DataSourceSchema.source_id == source_id,
+                DataSourceSchema.schema_name == schema_name,
+            )
+        )
+        if row is None:
+            row = DataSourceSchema(
+                source_id=source_id,
+                schema_name=schema_name,
+                is_enabled=is_enabled,
+            )
+            self._session.add(row)
+        else:
+            row.is_enabled = is_enabled
+        self._commit()
+        self._session.refresh(row)
+        return row
+
+    def delete_schema(self, source_id: int, schema_name: str) -> bool:
+        row = self._session.scalar(
+            select(DataSourceSchema).where(
+                DataSourceSchema.source_id == source_id,
+                DataSourceSchema.schema_name == schema_name,
+            )
+        )
+        if row is None:
+            return False
+        self._session.delete(row)
+        self._commit()
+        return True
 
     def count_resources(self, source_id: int) -> int:
         total = self._session.scalar(

@@ -1,8 +1,8 @@
 # IDE Backend
 
-Backend de la nueva Infraestructura de Datos Espaciales. La Fase 0 dejó la aplicación FastAPI ejecutable. La Fase 1 agregó el esquema interno del catálogo. La Fase 2.1 valida access tokens de Keycloak y separa ese resultado de los permisos de la API. La Fase 2.2 administra las conexiones PostgreSQL/PostGIS registradas en ese catálogo. No incluye pantallas de login, sesiones BFF ni clientes de GeoServer o GeoNetwork.
+Backend de la nueva Infraestructura de Datos Espaciales. La Fase 0 dejó la aplicación FastAPI ejecutable. La Fase 1 agregó el esquema interno del catálogo. La Fase 2.1 valida access tokens de Keycloak y separa ese resultado de los permisos de la API. La Fase 2.2 administra las conexiones PostgreSQL/PostGIS registradas en ese catálogo. La Fase 2.3 descubre esquemas, tablas y vistas de una fuente activa y permite registrarlas en `data_resource`. Las tablas administrativas viven en el esquema `ide_catalog`. No incluye pantallas de login, sesiones BFF ni clientes de GeoServer o GeoNetwork.
 
-El informe de inicialización está en [`docs/00_FASE_0_INICIALIZACION.md`](../docs/00_FASE_0_INICIALIZACION.md). El del modelo de datos está en [`docs/01_FASE_1_MODELO_DATOS.md`](../docs/01_FASE_1_MODELO_DATOS.md). El de autenticación está en [`docs/02_FASE_2_1_SEGURIDAD.md`](../docs/02_FASE_2_1_SEGURIDAD.md). El de conexiones externas está en [`docs/02_FASE_2_2_DATA_SOURCES.md`](../docs/02_FASE_2_2_DATA_SOURCES.md). Las decisiones de dominio siguen en [`docs/IDE_ARCHITECTURE_DECISIONS.md`](../docs/IDE_ARCHITECTURE_DECISIONS.md) y [`docs/IDE_DATABASE_DESIGN.md`](../docs/IDE_DATABASE_DESIGN.md).
+El informe de inicialización está en [`docs/00_FASE_0_INICIALIZACION.md`](../docs/00_FASE_0_INICIALIZACION.md). El del modelo de datos está en [`docs/01_FASE_1_MODELO_DATOS.md`](../docs/01_FASE_1_MODELO_DATOS.md). El de autenticación está en [`docs/02_FASE_2_1_SEGURIDAD.md`](../docs/02_FASE_2_1_SEGURIDAD.md). El de conexiones externas está en [`docs/02_FASE_2_2_DATA_SOURCES.md`](../docs/02_FASE_2_2_DATA_SOURCES.md). El traslado del catálogo a `ide_catalog` está en [`docs/02_ADECUACION_ESQUEMA_INTERNO.md`](../docs/02_ADECUACION_ESQUEMA_INTERNO.md). El descubrimiento y registro de recursos está en [`docs/02_FASE_2_3_DATA_RESOURCES.md`](../docs/02_FASE_2_3_DATA_RESOURCES.md). El uso de la misma base física con un rol restringido está en [`docs/02_ADECUACION_CONEXIONES_MISMA_DB.md`](../docs/02_ADECUACION_CONEXIONES_MISMA_DB.md). Las credenciales por fuente y los esquemas autorizados están en [`docs/02_ADECUACION_CREDENCIALES_ESQUEMAS.md`](../docs/02_ADECUACION_CREDENCIALES_ESQUEMAS.md). Las decisiones de dominio siguen en [`docs/IDE_ARCHITECTURE_DECISIONS.md`](../docs/IDE_ARCHITECTURE_DECISIONS.md) y [`docs/IDE_DATABASE_DESIGN.md`](../docs/IDE_DATABASE_DESIGN.md).
 
 ## Requisitos
 
@@ -42,12 +42,15 @@ uv run uvicorn ide.main:app --host 127.0.0.1 --port 8000
 - OpenAPI: `http://127.0.0.1:8000/openapi.json`
 - Identidad autenticada: `http://127.0.0.1:8000/api/v1/auth/me`
 - Conexiones externas: `http://127.0.0.1:8000/api/v1/data-sources`
+- Recursos registrados: `http://127.0.0.1:8000/api/v1/data-resources`
 
 `/health` solo indica que el proceso está vivo. No comprueba PostgreSQL, GeoServer, GeoNetwork ni Keycloak.
 
 `/api/v1/auth/me` exige un access token de Keycloak. No hay endpoint de usuario y contraseña. Si el proveedor no está configurado, esa ruta responde 401 y `/health` sigue disponible. La configuración y el flujo para obtener un token están en el informe de la Fase 2.1.
 
-`/api/v1/data-sources` exige el mismo token y el permiso `data_sources:manage`. Registra metadatos de una conexión. No acepta la contraseña, no abre la base externa al registrarla y no modifica sus tablas. La lista de destinos permitidos la define el despliegue en `IDE_DATA_SOURCE_ALLOWED_TARGETS`. El detalle está en el informe de la Fase 2.2.
+`/api/v1/data-sources` exige el mismo token y el permiso `data_sources:manage`. Registra metadatos de una conexión. Puede recibir una credencial de escritura o una referencia `env:NOMBRE`; no la devuelve, no abre la base externa al registrarla salvo cuando el destino es la propia base del catálogo, y no modifica sus tablas. La lista de destinos permitidos la define el despliegue en `IDE_DATA_SOURCE_ALLOWED_TARGETS`. El detalle está en el informe de la Fase 2.2 y en la adecuación de credenciales.
+
+El descubrimiento usa una fuente activa: `GET /api/v1/data-sources/{id}/schemas`, `GET /api/v1/data-sources/{id}/resources` y `GET /api/v1/data-sources/{id}/resources/{schema}/{name}` exigen `data_resources:discover`. Registrar y verificar (`/api/v1/data-resources`) exige `data_resources:manage`. Los esquemas descubribles son los habilitados para esa fuente en `data_source_schema`. Una fuente nueva no tiene ninguno. `ide_catalog` y los esquemas de sistema siguen excluidos. El detalle está en el informe de la Fase 2.3 y en la adecuación de credenciales.
 
 ## Pruebas y lint
 
@@ -57,9 +60,9 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-`uv run pytest` no abre PostgreSQL, Keycloak ni una base PostGIS externa. Cubre el arranque, `/health`, OpenAPI, los errores, el catálogo, la validación de access tokens generados en la propia prueba y la administración de conexiones con un verificador sustituible. Quedan omitidas las once pruebas que usan la base interna.
+`uv run pytest` no abre PostgreSQL, Keycloak ni una base PostGIS externa. Cubre el arranque, `/health`, OpenAPI, los errores, el catálogo, la validación de access tokens generados en la propia prueba, la administración de conexiones, el almacén local de secretos y el descubrimiento de recursos con un introspector sustituible. La última corrida de esta adecuación fue `107 passed, 14 skipped`. Quedan omitidas las catorce pruebas que usan PostgreSQL.
 
-Para ejecutarlas hace falta la base interna local ya migrada, llamada `ide`, sin tablas ajenas al catálogo. Leen `IDE_DATABASE_URL` desde `.env`, revierten cada cambio y no se conectan si el destino no cumple esas condiciones. Esas pruebas tampoco abren las direcciones de la lista de destinos:
+Para las de integridad hace falta la base interna local ya migrada a `0003_source_schemas`, llamada `ide`, con las tablas del catálogo en `ide_catalog` y sin tablas ajenas en ese esquema. Leen `IDE_DATABASE_URL` desde `.env`, revierten cada cambio y no se conectan si el destino no cumple esas condiciones. Esas pruebas tampoco abren las direcciones de la lista de destinos:
 
 ```powershell
 $env:IDE_CATALOG_TEST_USE_APP_DATABASE = "1"
@@ -67,29 +70,55 @@ uv run pytest tests/test_catalog_postgres.py tests/test_data_sources_postgres.py
 Remove-Item Env:IDE_CATALOG_TEST_USE_APP_DATABASE
 ```
 
+La prueba de descubrimiento crea y elimina la base desechable `ide_discovery_test` y el rol `ide_geo_reader`. Necesita PostGIS disponible en el servidor local. No toca la base `ide`:
+
+```powershell
+$env:IDE_RESOURCE_DISCOVERY_TEST = "1"
+uv run pytest tests/test_data_resources_postgres.py
+Remove-Item Env:IDE_RESOURCE_DISCOVERY_TEST
+```
+
+La prueba de la misma base física crea y elimina `ide_same_source_test` e `ide_other_source_test`, junto con roles de prueba. No toca la base `ide` ni ejecuta `scripts/local_ide_reader.sql`:
+
+```powershell
+$env:IDE_SAME_DATABASE_SOURCE_TEST = "1"
+uv run pytest tests/test_same_database_source.py
+Remove-Item Env:IDE_SAME_DATABASE_SOURCE_TEST
+```
+
+La prueba de traslado crea y elimina la base desechable `ide_schema_migration`. No toca la base `ide`:
+
+```powershell
+$env:IDE_CATALOG_MIGRATION_TEST = "1"
+uv run pytest tests/test_catalog_move.py
+Remove-Item Env:IDE_CATALOG_MIGRATION_TEST
+```
+
 ## Migraciones
 
-Alembic administra solo la base **interna** de la IDE. La revisión `0001_internal_catalog` crea las ocho tablas del catálogo. No usa `Base.metadata.create_all()`.
+Alembic administra solo la base **interna** de la IDE. `0001_internal_catalog` crea las ocho tablas en `public`. `0002_catalog_schema` las mueve a `ide_catalog` junto con sus índices, claves e identidades. `0003_source_schemas` agrega `data_source_schema` en `ide_catalog`. `alembic_version` también queda en `ide_catalog`. No se usa `Base.metadata.create_all()`.
 
-No ejecutar Alembic contra bases PostgreSQL/PostGIS externas de datos geográficos. Esas bases se registran como fuentes y este proyecto no las migra ni modifica sus tablas.
+No ejecutar Alembic contra bases PostgreSQL/PostGIS externas de datos geográficos. Esas bases se registran como fuentes y este proyecto no las migra ni modifica sus tablas. El autogenerado ignora todo esquema que no sea `ide_catalog`.
 
 `IDE_DATABASE_URL` debe apuntar a la base interna antes de estos comandos:
 
 ```powershell
 uv run alembic upgrade head
-uv run alembic downgrade base
 uv run alembic current
 uv run alembic check
 uv run alembic upgrade head --sql
+uv run alembic downgrade 0002_catalog_schema:0001_internal_catalog --sql
 uv run alembic downgrade 0001_internal_catalog:base --sql
 ```
 
-`upgrade head --sql` y `downgrade 0001_internal_catalog:base --sql` imprimen el SQL sin conectarse. El downgrade offline necesita el rango `revisión:destino`; `downgrade base --sql` no es válido en Alembic.
+`upgrade head` es el camino para aplicar el cambio. `current` debe mostrar `0003_source_schemas (head)` y `check` no debe proponer operaciones. Los comandos `--sql` imprimen SQL sin conectarse. El downgrade offline necesita el rango `revisión:destino`. Volver a `0001_internal_catalog` regresa las ocho tablas originales a `public` y elimina `data_source_schema`. `downgrade base` elimina el catálogo y no debe usarse sobre una base con datos que haya que conservar.
 
 ## Alcance y precaución
 
-La API no emite tokens ni guarda usuarios. Un access token válido no concede administración: el permiso `data_sources:manage` solo aparece si el rol del token está nombrado en `IDE_AUTH_PERMISSION_ROLES`. No hay clave de API estática ni un modo que desactive la validación.
+La API no emite tokens ni guarda usuarios. Un access token válido no concede administración. `data_sources:manage` administra conexiones. `data_resources:discover` consulta esquemas y relaciones. `data_resources:manage` registra y verifica recursos. Cada permiso aparece solo si el rol del token está nombrado en `IDE_AUTH_PERMISSION_ROLES`. No hay clave de API estática ni un modo que desactive la validación.
 
-Las conexiones externas solo pueden usar direcciones IP incluidas en `IDE_DATA_SOURCE_ALLOWED_TARGETS`. Si esa variable no está definida, no se puede registrar ninguna. La contraseña no es un campo de la API ni una columna: `credential_reference` apunta a un secreto del despliegue, y el único proveedor incluido lee variables `env:NOMBRE`.
+Las conexiones externas solo pueden usar direcciones IP incluidas en `IDE_DATA_SOURCE_ALLOWED_TARGETS`. Si esa variable no está definida, no se puede registrar ninguna. `credential_reference` sigue siendo un puntero. Una referencia `env:NOMBRE` lee una variable del proceso. Una referencia `local:` lee un archivo cifrado con AES-GCM; la clave está en `IDE_SECRET_MASTER_KEY` y los archivos en `IDE_SECRET_STORE_DIR`, fuera de la base y del repositorio. La API puede recibir la credencial al crear la fuente o al reemplazarla, y no la devuelve. El almacén local no reemplaza un gestor de secretos empresarial. Los esquemas se habilitan por fuente; `ide_catalog` y los esquemas de sistema no pueden incluirse. Habilitar un nombre no otorga privilegios PostgreSQL.
 
-Los códigos de error son estables y están en inglés para que una interfaz futura pueda traducirlos al español o al inglés. Los de plataforma son `internal_error`, `validation_error`, `http_error`, `unauthenticated`, `forbidden` y `authentication_unavailable`. Los de conexiones son `not_found`, `name_conflict`, `source_in_use`, `credential_unavailable`, `destination_not_allowed`, `internal_catalog_forbidden` y `connectivity_failed`. Los mensajes acompañantes son un respaldo técnico, no texto definitivo de la interfaz.
+La conexión de `IDE_DATABASE_URL` administra `ide_catalog` y no se reutiliza para descubrir tablas geográficas. Una fuente puede apuntar a la misma base física si el rol de esa conexión es restringido: sin superusuario, sin `CREATEROLE`, sin `BYPASSRLS`, sin `pg_read_all_data` ni `pg_write_all_data`, y sin acceso ni `SET ROLE` hacia el rol del catálogo. La comprobación se repite al registrar esa base, al verificar, al habilitar y al descubrir. El esquema `ide_catalog` sigue excluido del descubrimiento. El script de ejemplo para un rol local está en `scripts/local_ide_reader.sql`; no se ejecuta solo. El detalle está en el informe de conexiones en la misma base.
+
+Los códigos de error son estables y están en inglés para que una interfaz futura pueda traducirlos al español o al inglés. Los de plataforma son `internal_error`, `validation_error`, `http_error`, `unauthenticated`, `forbidden` y `authentication_unavailable`. Los de conexiones son `not_found`, `name_conflict`, `source_in_use`, `credential_unavailable`, `master_key_unavailable`, `master_key_invalid`, `destination_not_allowed`, `catalog_role_forbidden`, `schema_not_allowed`, `schema_not_found` y `connectivity_failed`. Los de recursos agregan `source_not_found`, `object_not_found`, `source_inactive`, `resource_conflict` y `discovery_forbidden`. Los mensajes acompañantes son un respaldo técnico, no texto definitivo de la interfaz.

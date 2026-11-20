@@ -15,6 +15,9 @@ def test_openapi_document_is_generated(client) -> None:
         "/api/v1/data-sources/{source_id}",
         "/api/v1/data-sources/{source_id}/status",
         "/api/v1/data-sources/{source_id}/verify",
+        "/api/v1/data-sources/{source_id}/credential",
+        "/api/v1/data-sources/{source_id}/authorized-schemas",
+        "/api/v1/data-sources/{source_id}/authorized-schemas/{schema_name}",
         "/api/v1/data-sources/{source_id}/schemas",
         "/api/v1/data-sources/{source_id}/resources",
         "/api/v1/data-sources/{source_id}/resources/{schema_name}/{object_name}",
@@ -33,6 +36,13 @@ def test_openapi_document_is_generated(client) -> None:
     assert document["paths"]["/api/v1/data-sources"]["get"]["security"]
     assert document["paths"]["/api/v1/data-sources/{source_id}/verify"]["post"]["security"]
     assert document["paths"]["/api/v1/data-sources/{source_id}/status"]["patch"]["security"]
+    assert document["paths"]["/api/v1/data-sources/{source_id}/credential"]["post"]["security"]
+    assert document["paths"]["/api/v1/data-sources/{source_id}/authorized-schemas"]["get"][
+        "security"
+    ]
+    schema_path = "/api/v1/data-sources/{source_id}/authorized-schemas/{schema_name}"
+    assert document["paths"][schema_path]["put"]["security"]
+    assert document["paths"][schema_path]["delete"]["security"]
     discovery_paths = (
         "/api/v1/data-sources/{source_id}/schemas",
         "/api/v1/data-sources/{source_id}/resources",
@@ -45,8 +55,10 @@ def test_openapi_document_is_generated(client) -> None:
     assert document["paths"]["/api/v1/data-resources/{resource_id}"]["get"]["security"]
     assert document["paths"]["/api/v1/data-resources/{resource_id}/verify"]["post"]["security"]
     create_schema = document["components"]["schemas"]["DataSourceCreate"]["properties"]
-    assert "password" not in create_schema
+    assert "password" in create_schema
     assert "credential_reference" in create_schema
+    response_schema = document["components"]["schemas"]["DataSourceResponse"]["properties"]
+    assert "password" not in response_schema
     resource_schema = document["components"]["schemas"]["DataResourceCreate"]["properties"]
     assert set(resource_schema) == {"source_id", "schema_name", "object_name"}
     assert "password" not in resource_schema

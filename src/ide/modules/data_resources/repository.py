@@ -4,7 +4,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ide.modules.registry import DataResource, DataSource
+from ide.modules.registry import DataResource, DataSource, DataSourceSchema
 
 
 class DataResourceRepository:
@@ -66,6 +66,17 @@ class DataResourceRepository:
         self._commit()
         self._session.refresh(source)
         return source
+
+    def enabled_schema_names(self, source_id: int) -> list[str]:
+        rows = self._session.scalars(
+            select(DataSourceSchema.schema_name)
+            .where(
+                DataSourceSchema.source_id == source_id,
+                DataSourceSchema.is_enabled.is_(True),
+            )
+            .order_by(DataSourceSchema.schema_name)
+        ).all()
+        return list(rows)
 
     def _commit(self) -> None:
         try:

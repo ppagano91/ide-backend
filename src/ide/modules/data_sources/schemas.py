@@ -1,14 +1,16 @@
 """Request and response models for data source administration."""
 
+from __future__ import annotations
+
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from ide.modules.data_sources.secrets import reference_is_well_formed
 
 
 class DataSourceCreate(BaseModel):
-    """Metadata for a new external connection. The password is not accepted."""
+    """Metadata for a new external connection. A supplied secret is write-only."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -18,6 +20,12 @@ class DataSourceCreate(BaseModel):
     database_name: str = Field(min_length=1, max_length=256)
     username: str = Field(min_length=1, max_length=256)
     credential_reference: str | None = Field(default=None, max_length=233)
+    password: SecretStr | None = Field(
+        default=None,
+        min_length=1,
+        max_length=256,
+        title="credential",
+    )
 
     @field_validator("name", "host", "database_name", "username")
     @classmethod
@@ -28,6 +36,21 @@ class DataSourceCreate(BaseModel):
     @classmethod
     def credential_pointer(cls, value: str | None) -> str | None:
         return normalized_reference(value)
+
+    @field_validator("password")
+    @classmethod
+    def credential_is_present(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        if value.get_secret_value().strip() == "":
+            raise ValueError("The credential must not be empty.")
+        return value
+
+    @model_validator(mode="after")
+    def one_credential_source(self) -> DataSourceCreate:
+        if self.password is not None and self.credential_reference is not None:
+            raise ValueError("Provide one credential source.")
+        return self
 
 
 class DataSourceUpdate(BaseModel):
@@ -53,6 +76,44 @@ class DataSourceUpdate(BaseModel):
     @classmethod
     def credential_pointer(cls, value: str | None) -> str | None:
         return normalized_reference(value)
+
+
+class DataSourceCredentialReplace(BaseModel):
+    """Replacement secret. The value is accepted and never returned."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    password: SecretStr = Field(min_length=1, max_length=256, title="credential")
+
+    @field_validator("password")
+    @classmethod
+    def credential_is_present(cls, value: SecretStr) -> SecretStr:
+        if value.get_secret_value().strip() == "":
+            raise ValueError("The credential must not be empty.")
+        return value
+
+
+class DataSourceSchemaUpdate(BaseModel):
+    """Enable or disable one schema for a source. This does not grant privileges."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    is_enabled: bool
+
+
+class DataSourceSchemaResponse(BaseModel):
+    """A schema name configured for one source."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    schema_name: str
+    is_enabled: bool
+
+
+class DataSourceSchemaPage(BaseModel):
+    """Schemas configured for one source."""
+
+    items: list[DataSourceSchemaResponse]
 
 
 class DataSourceStatusUpdate(BaseModel):

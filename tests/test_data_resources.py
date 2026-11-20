@@ -23,7 +23,6 @@ from ide.modules.data_resources.introspection import (
     RelationDetail,
 )
 from ide.modules.data_resources.models import DataResource
-from ide.modules.data_resources.policy import SchemaPolicy
 from ide.modules.data_resources.router import get_data_resource_service
 from ide.modules.data_resources.service import DataResourceService
 from ide.modules.data_sources.destinations import DestinationPolicy
@@ -43,6 +42,7 @@ class MemoryRepository:
     def __init__(self) -> None:
         self.sources: dict[int, DataSource] = {}
         self.rows: dict[int, DataResource] = {}
+        self.enabled: dict[int, set[str]] = {}
         self._next = 1
         self.fail_insert = False
 
@@ -104,6 +104,9 @@ class MemoryRepository:
         self.sources[source.id] = source
         return source
 
+    def enabled_schema_names(self, source_id: int) -> list[str]:
+        return sorted(self.enabled.get(source_id, set()))
+
 
 class FakeSecrets:
     def resolve(self, reference: str | None) -> str:
@@ -122,7 +125,8 @@ class FakeIntrospector:
 
     def list_schemas(self, **kwargs: object) -> tuple[list[str], int]:
         self._touch("schemas", kwargs)
-        return ["gis"], 1
+        allowed = [str(name) for name in kwargs["allowed_schemas"]]  # type: ignore[union-attr]
+        return allowed, len(allowed)
 
     def list_relations(self, **kwargs: object) -> tuple[list[DiscoveredRelation], int]:
         self._touch("relations", kwargs)
@@ -163,6 +167,7 @@ class FakeIntrospector:
 
     def _touch(self, operation: str, kwargs: dict[str, object]) -> None:
         self.calls.append(operation)
+        self.kwargs = kwargs
         self.passwords.append(str(kwargs.get("password")))
         if self.error is not None:
             raise self.error
@@ -244,7 +249,6 @@ def _source(**overrides: object) -> DataSource:
 def api() -> Iterator[tuple[TestClient, MemoryRepository, FakeIntrospector]]:
     settings = _settings(
         data_source_allowed_targets="203.0.113.10:5432,127.0.0.1:5432",
-        data_resource_allowed_schemas="gis",
         auth_permission_roles={
             "data_sources:manage": ["ide-data-sources-manager"],
             "data_resources:discover": [DISCOVER_ROLE],
@@ -254,6 +258,7 @@ def api() -> Iterator[tuple[TestClient, MemoryRepository, FakeIntrospector]]:
     application = create_app(settings)
     repository = MemoryRepository()
     repository.sources[1] = _source()
+    repository.enabled[1] = {"gis"}
     introspector = FakeIntrospector()
     application.state.jwks_client = JwksClient(
         "https://idp.example/realms/ide/protocol/openid-connect/certs",
@@ -264,7 +269,6 @@ def api() -> Iterator[tuple[TestClient, MemoryRepository, FakeIntrospector]]:
     service = DataResourceService(
         repository,  # type: ignore[arg-type]
         DestinationPolicy.from_entries(settings.data_source_allowed_targets),
-        SchemaPolicy.from_entries(settings.data_resource_allowed_schemas),
         FakeSecrets(),  # type: ignore[arg-type]
         introspector,  # type: ignore[arg-type]
         InternalCatalog.from_url(settings.database_url.get_secret_value()),
@@ -360,7 +364,6 @@ def test_empty_allow_list_returns_no_schemas_without_connecting() -> None:
     service = DataResourceService(
         repository,  # type: ignore[arg-type]
         DestinationPolicy.from_entries(settings.data_source_allowed_targets),
-        SchemaPolicy.from_entries(()),
         FakeSecrets(),  # type: ignore[arg-type]
         introspector,  # type: ignore[arg-type]
         InternalCatalog.from_url(settings.database_url.get_secret_value()),
@@ -391,6 +394,21 @@ def test_reserved_and_unlisted_schemas_are_rejected(api) -> None:
     assert unlisted.status_code == 422
     assert unlisted.json()["error"]["code"] == "schema_not_allowed"
     assert introspector.calls == []
+
+
+def test_each_source_discovers_only_its_enabled_schemas(api) -> None:
+    test_client, repository, introspector = api
+    second = _source()
+    second.id = 2
+    repository.sources[2] = second
+    repository.enabled[2] = {"cultura"}
+    response = test_client.get("/api/v1/data-sources/2/schemas", headers=_auth(DISCOVER_ROLE))
+    assert response.status_code == 200
+    assert response.json()["items"] == ["cultura"]
+    assert introspector.kwargs["allowed_schemas"] == ("cultura",)
+    first = test_client.get("/api/v1/data-sources/1/schemas", headers=_auth(DISCOVER_ROLE))
+    assert first.json()["items"] == ["gis"]
+    assert introspector.kwargs["allowed_schemas"] == ("gis",)
 
 
 def test_discovery_returns_relations_keys_and_geometries(api) -> None:

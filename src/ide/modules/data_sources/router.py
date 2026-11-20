@@ -16,12 +16,16 @@ from ide.modules.data_sources.repository import DataSourceRepository
 from ide.modules.data_sources.schemas import (
     ConnectivityResponse,
     DataSourceCreate,
+    DataSourceCredentialReplace,
     DataSourcePage,
     DataSourceResponse,
+    DataSourceSchemaPage,
+    DataSourceSchemaResponse,
+    DataSourceSchemaUpdate,
     DataSourceStatusUpdate,
     DataSourceUpdate,
 )
-from ide.modules.data_sources.secrets import EnvSecretResolver
+from ide.modules.data_sources.secrets import build_secret_store
 from ide.modules.data_sources.service import DataSourceRejected, DataSourceService, InternalCatalog
 
 router = APIRouter(prefix="/data-sources", tags=["data-sources"])
@@ -46,6 +50,18 @@ _ERRORS = {
         "credential_unavailable",
         "The credential reference cannot be resolved.",
     ),
+    "master_key_unavailable": (
+        409,
+        "master_key_unavailable",
+        "The local secret store is not configured.",
+    ),
+    "master_key_invalid": (
+        409,
+        "master_key_invalid",
+        "The local secret cannot be opened.",
+    ),
+    "schema_not_allowed": (422, "schema_not_allowed", "The schema name is not allowed."),
+    "schema_not_found": (404, "schema_not_found", "The schema is not configured for this source."),
     "connectivity_failed": (422, "connectivity_failed", "The database could not be reached."),
 }
 
@@ -59,7 +75,12 @@ def get_data_source_service(
     return DataSourceService(
         repository=DataSourceRepository(session),
         policy=DestinationPolicy.from_entries(settings.data_source_allowed_targets),
-        secrets=EnvSecretResolver(),
+        secrets=build_secret_store(
+            None
+            if settings.secret_master_key is None
+            else settings.secret_master_key.get_secret_value(),
+            settings.secret_store_dir,
+        ),
         connectivity=PostgresConnectivity(
             timeout_seconds=settings.data_source_connect_timeout_seconds,
             sslmode=settings.data_source_sslmode,
@@ -149,6 +170,80 @@ def update_data_source_status(
     """Enable only after destination, credential, and connectivity checks."""
     source = _call(lambda: service.set_active(source_id, is_active=payload.is_active))
     return DataSourceResponse.model_validate(source)
+
+
+@router.post(
+    "/{source_id}/credential",
+    response_model=DataSourceResponse,
+    summary="Reemplazar credencial",
+)
+def replace_data_source_credential(
+    source_id: Annotated[int, Path(ge=1)],
+    payload: DataSourceCredentialReplace,
+    _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
+    service: Annotated[DataSourceService, Depends(get_data_source_service)],
+) -> DataSourceResponse:
+    """Store a new secret and leave the connection inactive until it is checked again."""
+    source = _call(
+        lambda: service.replace_credential(source_id, payload.password.get_secret_value())
+    )
+    return DataSourceResponse.model_validate(source)
+
+
+@router.get(
+    "/{source_id}/authorized-schemas",
+    response_model=DataSourceSchemaPage,
+    summary="Listar esquemas autorizados",
+)
+def list_authorized_schemas(
+    source_id: Annotated[int, Path(ge=1)],
+    _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
+    service: Annotated[DataSourceService, Depends(get_data_source_service)],
+) -> DataSourceSchemaPage:
+    """Return the schemas configured for one source."""
+    rows = _call(lambda: service.list_source_schemas(source_id))
+    return DataSourceSchemaPage(
+        items=[DataSourceSchemaResponse.model_validate(row) for row in rows]
+    )
+
+
+@router.put(
+    "/{source_id}/authorized-schemas/{schema_name}",
+    response_model=DataSourceSchemaResponse,
+    summary="Habilitar o deshabilitar esquema",
+)
+def set_authorized_schema(
+    source_id: Annotated[int, Path(ge=1)],
+    schema_name: Annotated[str, Path(pattern=r"^[a-z_][a-z0-9_]{0,62}$")],
+    payload: DataSourceSchemaUpdate,
+    _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
+    service: Annotated[DataSourceService, Depends(get_data_source_service)],
+) -> DataSourceSchemaResponse:
+    """Record a schema for this source. PostgreSQL privileges are not granted."""
+    row = _call(
+        lambda: service.set_schema(
+            source_id,
+            schema_name,
+            is_enabled=payload.is_enabled,
+        )
+    )
+    return DataSourceSchemaResponse.model_validate(row)
+
+
+@router.delete(
+    "/{source_id}/authorized-schemas/{schema_name}",
+    status_code=204,
+    summary="Quitar esquema autorizado",
+)
+def delete_authorized_schema(
+    source_id: Annotated[int, Path(ge=1)],
+    schema_name: Annotated[str, Path(pattern=r"^[a-z_][a-z0-9_]{0,62}$")],
+    _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
+    service: Annotated[DataSourceService, Depends(get_data_source_service)],
+) -> Response:
+    """Remove a schema from this source. PostgreSQL privileges are left unchanged."""
+    _call(lambda: service.delete_schema(source_id, schema_name))
+    return Response(status_code=204)
 
 
 @router.delete("/{source_id}", status_code=204, summary="Eliminar conexión")

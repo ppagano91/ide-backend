@@ -1,5 +1,6 @@
 """Application settings loaded from the environment."""
 
+import base64
 import json
 import re
 from functools import lru_cache
@@ -11,7 +12,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ide.core.security import ALLOWED_JWT_ALGORITHMS
 from ide.modules.auth.identity import Permission
-from ide.modules.data_resources.policy import parse_allowed_schemas
 from ide.modules.data_sources.destinations import parse_allowed_targets
 
 EnvironmentName = Literal["local", "test", "staging", "production"]
@@ -57,7 +57,8 @@ class Settings(BaseSettings):
     data_source_allowed_targets: tuple[str, ...] = ()
     data_source_connect_timeout_seconds: int = Field(default=5, ge=1, le=30)
     data_source_sslmode: DataSourceSslMode = "require"
-    data_resource_allowed_schemas: tuple[str, ...] = ()
+    secret_master_key: SecretStr | None = None
+    secret_store_dir: str | None = None
 
     @field_validator("database_url", mode="before")
     @classmethod
@@ -183,13 +184,36 @@ class Settings(BaseSettings):
             for address, port in sorted(parsed)
         )
 
-    @field_validator("data_resource_allowed_schemas", mode="before")
+    @field_validator("secret_master_key", mode="before")
     @classmethod
-    def allowed_resource_schemas(cls, value: object) -> tuple[str, ...]:
+    def master_key_is_configured_bytes(cls, value: object) -> str | None:
+        if value is None or value == "":
+            return None
+        if isinstance(value, SecretStr):
+            raw = value.get_secret_value().strip()
+        elif isinstance(value, str):
+            raw = value.strip()
+        else:
+            raise ValueError("IDE_SECRET_MASTER_KEY must be a string.")
+        if raw == "":
+            return None
         try:
-            return parse_allowed_schemas(_string_items(value))
-        except ValueError as exc:
-            raise ValueError("IDE_DATA_RESOURCE_ALLOWED_SCHEMAS has an invalid schema.") from exc
+            decoded = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+        except Exception as exc:
+            raise ValueError("IDE_SECRET_MASTER_KEY must be 32 bytes of url-safe base64.") from exc
+        if len(decoded) != 32:
+            raise ValueError("IDE_SECRET_MASTER_KEY must be 32 bytes of url-safe base64.")
+        return raw
+
+    @field_validator("secret_store_dir", mode="before")
+    @classmethod
+    def secret_directory(cls, value: object) -> str | None:
+        if value is None or value == "":
+            return None
+        if not isinstance(value, str):
+            raise ValueError("IDE_SECRET_STORE_DIR must be a string.")
+        normalized = value.strip()
+        return normalized or None
 
     @field_validator("api_v1_prefix")
     @classmethod
@@ -219,9 +243,9 @@ class Settings(BaseSettings):
         """Return the Keycloak certificate endpoint derived from the issuer."""
         return f"{self.oidc_issuer}/protocol/openid-connect/certs"
 
-    @field_serializer("database_url")
-    def serialize_database_url(self, _value: SecretStr) -> str:
-        return "***"
+    @field_serializer("database_url", "secret_master_key")
+    def serialize_secrets(self, value: SecretStr | None) -> str:
+        return "***" if value is not None else ""
 
 
 def _string_items(value: object) -> tuple[str, ...]:

@@ -97,11 +97,15 @@ def test_authentication_is_unconfigured_until_issuer_and_audience_exist() -> Non
     assert configured.auth_permission_roles == {}
 
 
-def test_resource_schema_allow_list_rejects_reserved_names() -> None:
-    assert _settings().data_resource_allowed_schemas == ()
-    settings = _settings(data_resource_allowed_schemas="gis, public")
-    assert settings.data_resource_allowed_schemas == ("gis", "public")
+def test_master_key_is_optional_and_must_be_32_bytes() -> None:
+    assert _settings().secret_master_key is None
+    assert _settings().secret_store_dir is None
+    settings = _settings(
+        secret_master_key="AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        secret_store_dir="secrets",
+    )
+    assert settings.secret_master_key is not None
+    assert settings.secret_master_key.get_secret_value().endswith("=")
+    assert settings.secret_store_dir == "secrets"
     with pytest.raises(ValidationError):
-        _settings(data_resource_allowed_schemas="gis,ide_catalog")
-    with pytest.raises(ValidationError):
-        _settings(data_resource_allowed_schemas="pg_temp")
+        _settings(secret_master_key="not-a-key")

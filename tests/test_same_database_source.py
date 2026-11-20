@@ -16,7 +16,6 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from ide.modules.data_resources.introspection import PostgresIntrospector
-from ide.modules.data_resources.policy import SchemaPolicy
 from ide.modules.data_resources.repository import DataResourceRepository
 from ide.modules.data_resources.schemas import DataResourceCreate
 from ide.modules.data_resources.service import DataResourceRejected, DataResourceService
@@ -102,6 +101,8 @@ def test_restricted_role_can_use_the_catalog_database() -> None:
         assert created.is_active is False
         enabled = catalog.sources.set_active(created.id, is_active=True)
         assert enabled.is_active is True
+        for schema in SCHEMAS:
+            catalog.sources.set_schema(created.id, schema, is_enabled=True)
         schemas, total = catalog.resources.list_schemas(created.id, limit=50, offset=0)
         assert schemas == sorted(SCHEMAS)
         assert total == 4
@@ -235,7 +236,6 @@ def _services(engine: object) -> _Catalog:
     resources = DataResourceService(
         DataResourceRepository(session),
         policy,
-        SchemaPolicy.from_entries(SCHEMAS),
         secrets,
         PostgresIntrospector(timeout_seconds=5, sslmode="disable"),
         catalog,
