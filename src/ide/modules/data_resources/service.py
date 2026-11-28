@@ -1,32 +1,62 @@
 """Use cases for discovering and registering external relations."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from sqlalchemy.exc import IntegrityError
 
 from ide.modules.data_resources.introspection import (
+    ColumnFact,
     ConnectivityFailed,
     DiscoveredRelation,
+    GeometryFact,
     PostgresIntrospector,
     PrivilegeRejected,
     RelationDetail,
+    SpatialCatalogUnavailable,
 )
-from ide.modules.data_resources.models import DataResource
+from ide.modules.data_resources.models import DataResource, DataResourceColumn
 from ide.modules.data_resources.policy import IDENTIFIER, schema_is_reserved
 from ide.modules.data_resources.repository import DataResourceRepository
-from ide.modules.data_resources.schemas import DataResourceCreate
+from ide.modules.data_resources.schemas import ColumnConfigUpdate, DataResourceCreate
 from ide.modules.data_sources.destinations import DestinationNotAllowed, DestinationPolicy
 from ide.modules.data_sources.models import DataSource
 from ide.modules.data_sources.secrets import (
-    CompositeSecretStore,
     CredentialUnavailable,
-    EnvSecretResolver,
     MasterKeyInvalid,
     MasterKeyUnavailable,
+    SecretStore,
 )
 from ide.modules.data_sources.service import InternalCatalog
 from ide.modules.states import ValidationStatus
+
+
+@dataclass(frozen=True, slots=True)
+class PresentedColumn:
+    """One live column joined with its optional presentation row."""
+
+    fact: ColumnFact
+    geometry: GeometryFact | None
+    in_primary_key: bool
+    in_foreign_key: bool
+    display_names: dict[str, str] | None
+    display_order: int | None
+    is_visible: bool
+    is_editable: bool
+    is_required: bool | None
+    is_primary_geometry: bool
+    structurally_editable: bool
+    configured: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ColumnListing:
+    """Physical columns of a registered resource and the stored display SRID."""
+
+    resource: DataResource
+    object_type: str
+    columns: tuple[PresentedColumn, ...]
 
 
 class DataResourceRejected(Exception):
@@ -44,7 +74,7 @@ class DataResourceService:
         self,
         repository: DataResourceRepository,
         policy: DestinationPolicy,
-        secrets: EnvSecretResolver | CompositeSecretStore,
+        secrets: SecretStore,
         introspector: PostgresIntrospector,
         catalog: InternalCatalog,
     ) -> None:
@@ -149,6 +179,56 @@ class DataResourceService:
         except IntegrityError as exc:
             raise DataResourceRejected("resource_conflict") from exc
 
+    def list_columns(self, resource_id: int) -> ColumnListing:
+        resource, detail = self._structure(resource_id)
+        stored = {row.column_name: row for row in self._repository.list_columns(resource.id)}
+        return ColumnListing(
+            resource=resource,
+            object_type=detail.object_type,
+            columns=tuple(_present(detail, fact, stored.get(fact.name)) for fact in detail.columns),
+        )
+
+    def configure_column(
+        self,
+        resource_id: int,
+        column_name: str,
+        data: ColumnConfigUpdate,
+    ) -> PresentedColumn:
+        resource, detail = self._structure(resource_id)
+        fact = next((column for column in detail.columns if column.name == column_name), None)
+        if fact is None:
+            raise DataResourceRejected("column_not_found")
+        geometry = _geometry(detail, column_name)
+        if data.is_primary_geometry and geometry is None:
+            raise DataResourceRejected("geometry_not_spatial")
+        if data.is_editable and not _structurally_editable(detail.object_type, fact):
+            raise DataResourceRejected("column_not_editable")
+        if data.is_primary_geometry:
+            current = self._repository.primary_geometry(resource.id)
+            if current is not None and current.column_name != column_name:
+                raise DataResourceRejected("primary_geometry_conflict")
+        row = self._repository.get_column(resource.id, column_name)
+        created = row is None
+        if row is None:
+            row = DataResourceColumn(resource_id=resource.id, column_name=column_name)
+        _apply_config(row, data)
+        try:
+            saved = (
+                self._repository.add_column(row) if created else self._repository.save_column(row)
+            )
+        except IntegrityError as exc:
+            raise DataResourceRejected("primary_geometry_conflict") from exc
+        return _present(detail, fact, saved)
+
+    def set_display_srid(self, resource_id: int, display_srid: int | None) -> DataResource:
+        resource = self._require_resource(resource_id)
+        source = self._active_source(resource.source_id)
+        self._schema(source.id, resource.schema_name, self._enabled(source.id))
+        if display_srid is not None:
+            self._confirm_srid(source, display_srid)
+        resource.display_srid = display_srid
+        return self._repository.save(resource)
+
     def verify(self, resource_id: int) -> tuple[DataResource, str]:
         resource = self._require_resource(resource_id)
         source = self._active_source(resource.source_id)
@@ -245,6 +325,31 @@ class DataResourceService:
         source.is_active = False
         self._repository.save_source(source)
 
+    def _structure(self, resource_id: int) -> tuple[DataResource, RelationDetail]:
+        resource = self._require_resource(resource_id)
+        source = self._active_source(resource.source_id)
+        self._schema(source.id, resource.schema_name, self._enabled(source.id))
+        detail = self._lookup(source, resource.schema_name, resource.object_name)
+        if detail is None:
+            raise DataResourceRejected("object_not_found")
+        return resource, detail
+
+    def _confirm_srid(self, source: DataSource, srid: int) -> None:
+        password = self._password(source)
+
+        def lookup() -> bool:
+            return self._introspector.spatial_reference_exists(
+                **self._target(source, password),
+                srid=srid,
+            )
+
+        try:
+            available = self._discover(source, lookup)
+        except SpatialCatalogUnavailable as exc:
+            raise DataResourceRejected("srid_unavailable") from exc
+        if not available:
+            raise DataResourceRejected("srid_not_found")
+
     def _require_resource(self, resource_id: int) -> DataResource:
         resource = self._repository.get(resource_id)
         if resource is None:
@@ -254,3 +359,50 @@ class DataResourceService:
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _geometry(detail: RelationDetail, column_name: str) -> GeometryFact | None:
+    return next((item for item in detail.geometries if item.name == column_name), None)
+
+
+def _structurally_editable(object_type: str, fact: ColumnFact) -> bool:
+    """Return whether a later editor could write the column without a special override.
+
+    Views and materialized views stay read-only. Generated columns and
+    ``GENERATED ALWAYS`` identity columns are rejected. This does not grant
+    ``UPDATE`` and does not inspect the current role's privileges.
+    """
+    if object_type != "TABLE":
+        return False
+    return not (fact.generated or fact.identity == "always")
+
+
+def _apply_config(row: DataResourceColumn, data: ColumnConfigUpdate) -> None:
+    row.display_names = data.display_names
+    row.display_order = data.display_order
+    row.is_visible = data.is_visible
+    row.is_editable = data.is_editable
+    row.is_required = data.is_required
+    row.is_primary_geometry = data.is_primary_geometry
+
+
+def _present(
+    detail: RelationDetail,
+    fact: ColumnFact,
+    stored: DataResourceColumn | None,
+) -> PresentedColumn:
+    primary = () if detail.primary_key is None else detail.primary_key.columns
+    return PresentedColumn(
+        fact=fact,
+        geometry=_geometry(detail, fact.name),
+        in_primary_key=fact.name in primary,
+        in_foreign_key=any(fact.name in key.columns for key in detail.foreign_keys),
+        display_names=None if stored is None else stored.display_names,
+        display_order=None if stored is None else stored.display_order,
+        is_visible=True if stored is None else stored.is_visible,
+        is_editable=False if stored is None else stored.is_editable,
+        is_required=None if stored is None else stored.is_required,
+        is_primary_geometry=False if stored is None else stored.is_primary_geometry,
+        structurally_editable=_structurally_editable(detail.object_type, fact),
+        configured=stored is not None,
+    )

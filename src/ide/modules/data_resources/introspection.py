@@ -6,11 +6,14 @@ elevated and must not be able to use ``ide_catalog``.
 """
 
 import logging
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Literal
 
 import psycopg
+from psycopg import sql
 
 from ide.modules.data_sources.privileges import PrivilegeRejected, assert_restricted
 
@@ -24,6 +27,13 @@ class ConnectivityFailed(Exception):
     """The external database could not be reached or did not answer."""
 
 
+class SpatialCatalogUnavailable(Exception):
+    """PostGIS ``spatial_ref_sys`` is absent or the role cannot read it."""
+
+
+_IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+
+
 @dataclass(frozen=True, slots=True)
 class DiscoveredRelation:
     """One table or view visible to the database role."""
@@ -35,12 +45,19 @@ class DiscoveredRelation:
 
 @dataclass(frozen=True, slots=True)
 class ColumnFact:
-    """One column as described by PostgreSQL, not by reading its values."""
+    """One column as described by PostgreSQL, not by reading its values.
+
+    ``default_value`` is the ordinary column default. A generated or identity
+    column leaves it empty; those facts are ``generated`` and ``identity``.
+    """
 
     name: str
     data_type: str
     nullable: bool
     ordinal: int
+    default_value: str | None = None
+    generated: bool = False
+    identity: Literal["always", "by_default"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +216,35 @@ class PostgresIntrospector:
             geometries=geometries,
         )
 
+    def spatial_reference_exists(
+        self,
+        *,
+        host: str,
+        port: int,
+        database_name: str,
+        username: str,
+        password: str,
+        srid: int,
+        catalog_role: str | None = None,
+    ) -> bool:
+        """Return whether PostGIS lists this SRID. Do not transform geometries."""
+        with self._session(
+            host=host,
+            port=port,
+            database_name=database_name,
+            username=username,
+            password=password,
+            catalog_role=catalog_role,
+        ) as connection:
+            located = connection.execute(_SPATIAL_REF_SYS).fetchone()
+            if located is None or _IDENTIFIER.fullmatch(str(located[0])) is None:
+                raise SpatialCatalogUnavailable
+            statement = sql.SQL(
+                "SELECT EXISTS (SELECT 1 FROM {}.spatial_ref_sys WHERE srid = %s)"
+            ).format(sql.Identifier(str(located[0])))
+            found = connection.execute(statement, (srid,)).fetchone()
+        return bool(found is not None and found[0])
+
     @contextmanager
     def _session(
         self,
@@ -244,7 +290,24 @@ def _relation(row: tuple[object, ...]) -> DiscoveredRelation:
 
 
 def _column(row: tuple[object, ...]) -> ColumnFact:
-    return ColumnFact(str(row[0]), str(row[1]), bool(row[3]), int(row[2]))
+    generated = bool(row[5])
+    identity: Literal["always", "by_default"] | None
+    if row[6] == "always":
+        identity = "always"
+    elif row[6] == "by_default":
+        identity = "by_default"
+    else:
+        identity = None
+    default_value = None if row[4] is None or generated or identity is not None else str(row[4])
+    return ColumnFact(
+        str(row[0]),
+        str(row[1]),
+        bool(row[3]),
+        int(row[2]),
+        default_value,
+        generated,
+        identity,
+    )
 
 
 def _foreign_key(row: tuple[object, ...]) -> ForeignKeyFact:
@@ -326,12 +389,36 @@ _FIND_RELATION = """
 """
 
 _COLUMNS = """
-    SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnum, NOT a.attnotnull
+    SELECT
+        a.attname,
+        pg_catalog.format_type(a.atttypid, a.atttypmod),
+        a.attnum,
+        NOT a.attnotnull,
+        pg_catalog.pg_get_expr(d.adbin, d.adrelid),
+        a.attgenerated <> '',
+        CASE a.attidentity
+            WHEN 'a' THEN 'always'
+            WHEN 'd' THEN 'by_default'
+            ELSE NULL
+        END
     FROM pg_catalog.pg_attribute AS a
+    LEFT JOIN pg_catalog.pg_attrdef AS d
+      ON d.adrelid = a.attrelid AND d.adnum = a.attnum
     WHERE a.attrelid = %s
       AND a.attnum > 0
       AND NOT a.attisdropped
     ORDER BY a.attnum
+"""
+
+_SPATIAL_REF_SYS = """
+    SELECT n.nspname
+    FROM pg_catalog.pg_class AS c
+    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE c.relname = 'spatial_ref_sys'
+      AND c.relkind = 'r'
+      AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+    ORDER BY n.nspname = 'public' DESC, n.nspname
+    LIMIT 1
 """
 
 _PRIMARY_KEY = """

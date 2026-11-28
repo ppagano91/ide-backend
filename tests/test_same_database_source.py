@@ -8,9 +8,12 @@ to the application database ``ide`` and does not change its roles.
 import os
 import secrets
 import string
+import tempfile
+from pathlib import Path
 
 import psycopg
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
@@ -23,7 +26,7 @@ from ide.modules.data_sources.connectivity import PostgresConnectivity
 from ide.modules.data_sources.destinations import DestinationPolicy
 from ide.modules.data_sources.repository import DataSourceRepository
 from ide.modules.data_sources.schemas import DataSourceCreate
-from ide.modules.data_sources.secrets import EnvSecretResolver
+from ide.modules.data_sources.secrets import LocalEncryptedStore
 from ide.modules.data_sources.service import (
     DataSourceRejected,
     DataSourceService,
@@ -45,14 +48,6 @@ SWITCHER = "ide_same_switcher"
 GLOBAL_ROLE = "ide_same_global"
 OTHER_READER = "ide_other_reader"
 SCHEMAS = ("transporte", "cultura", "catastro", "educacion")
-_ENV_NAMES = {
-    READER: "IDE_SAME_READER_PASSWORD",
-    CATALOG_ROLE: "IDE_SAME_CATALOG_PASSWORD",
-    SWITCHER: "IDE_SAME_SWITCHER_PASSWORD",
-    GLOBAL_ROLE: "IDE_SAME_GLOBAL_PASSWORD",
-    OTHER_READER: "IDE_OTHER_READER_PASSWORD",
-    "admin": "IDE_SAME_ADMIN_PASSWORD",
-}
 
 
 def test_restricted_role_can_use_the_catalog_database() -> None:
@@ -64,12 +59,14 @@ def test_restricted_role_can_use_the_catalog_database() -> None:
     if not source.username:
         pytest.fail("The local database URL has no role name for the elevated-role check.")
 
-    passwords = {name: _password() for name in _ENV_NAMES}
+    passwords = {
+        name: _password()
+        for name in (READER, CATALOG_ROLE, SWITCHER, GLOBAL_ROLE, OTHER_READER, "admin")
+    }
     if source.password:
         passwords["admin"] = source.password
-    previous = {env: os.environ.get(env) for env in _ENV_NAMES.values()}
-    for role, env_name in _ENV_NAMES.items():
-        os.environ[env_name] = passwords[role]
+    secret_dir = tempfile.TemporaryDirectory()
+    secret_store = LocalEncryptedStore(Path(secret_dir.name), bytes(range(32)))
     admin = source.set(database="postgres")
     same = source.set(database=SAME_DATABASE)
     other = source.set(database=OTHER_DATABASE)
@@ -87,7 +84,7 @@ def test_restricted_role_can_use_the_catalog_database() -> None:
         _alembic(same, "upgrade", "head")
         with same_engine.begin() as connection:
             _prepare_same_database(connection, passwords)
-        catalog = _services(same_engine)
+        catalog = _services(same_engine, secret_store)
         created = catalog.sources.create(
             DataSourceCreate(
                 name="geographic",
@@ -95,7 +92,7 @@ def test_restricted_role_can_use_the_catalog_database() -> None:
                 port=5432,
                 database_name=SAME_DATABASE,
                 username=READER,
-                credential_reference=f"env:{_ENV_NAMES[READER]}",
+                password=SecretStr(passwords[READER]),
             )
         )
         assert created.is_active is False
@@ -121,15 +118,10 @@ def test_restricted_role_can_use_the_catalog_database() -> None:
         assert registered.is_active is False
         assert registered.validation_status == "VALID"
         _assert_reader_cannot_touch_catalog(passwords[READER])
-        _assert_rejected(
-            catalog.sources,
-            "superuser",
-            str(source.username),
-            _ENV_NAMES["admin"],
-        )
-        _assert_rejected(catalog.sources, "catalog-owner", CATALOG_ROLE, _ENV_NAMES[CATALOG_ROLE])
-        _assert_rejected(catalog.sources, "role-switcher", SWITCHER, _ENV_NAMES[SWITCHER])
-        _assert_rejected(catalog.sources, "global-reader", GLOBAL_ROLE, _ENV_NAMES[GLOBAL_ROLE])
+        _assert_rejected(catalog.sources, "superuser", str(source.username), passwords["admin"])
+        _assert_rejected(catalog.sources, "catalog-owner", CATALOG_ROLE, passwords[CATALOG_ROLE])
+        _assert_rejected(catalog.sources, "role-switcher", SWITCHER, passwords[SWITCHER])
+        _assert_rejected(catalog.sources, "global-reader", GLOBAL_ROLE, passwords[GLOBAL_ROLE])
 
         pending = catalog.sources.create(
             DataSourceCreate(
@@ -138,7 +130,7 @@ def test_restricted_role_can_use_the_catalog_database() -> None:
                 port=5432,
                 database_name=OTHER_DATABASE,
                 username=OTHER_READER,
-                credential_reference=f"env:{_ENV_NAMES[OTHER_READER]}",
+                password=SecretStr(passwords[OTHER_READER]),
             )
         )
         assert pending.is_active is False
@@ -159,7 +151,7 @@ def test_restricted_role_can_use_the_catalog_database() -> None:
                 port=5432,
                 database_name=OTHER_DATABASE,
                 username=str(source.username),
-                credential_reference=f"env:{_ENV_NAMES['admin']}",
+                password=SecretStr(passwords["admin"]),
             )
         )
         with pytest.raises(DataSourceRejected) as other_admin:
@@ -196,11 +188,7 @@ def test_restricted_role_can_use_the_catalog_database() -> None:
             for role in (SWITCHER, GLOBAL_ROLE, READER, CATALOG_ROLE, OTHER_READER):
                 connection.execute(text(f"DROP ROLE IF EXISTS {role}"))
         admin_engine.dispose()
-        for env_name, value in previous.items():
-            if value is None:
-                os.environ.pop(env_name, None)
-            else:
-                os.environ[env_name] = value
+        secret_dir.cleanup()
 
 
 class _Catalog:
@@ -215,7 +203,7 @@ class _Catalog:
         self.resources = resources
 
 
-def _services(engine: object) -> _Catalog:
+def _services(engine: object, secret_store: LocalEncryptedStore) -> _Catalog:
     session = Session(engine)  # type: ignore[arg-type]
     catalog = InternalCatalog(
         host="127.0.0.1",
@@ -224,7 +212,7 @@ def _services(engine: object) -> _Catalog:
         role_name=CATALOG_ROLE,
     )
     policy = DestinationPolicy.from_entries(("127.0.0.1:5432",))
-    secrets = EnvSecretResolver()
+    secrets = secret_store
     connectivity = PostgresConnectivity(timeout_seconds=5, sslmode="disable")
     sources = DataSourceService(
         DataSourceRepository(session),
@@ -330,7 +318,7 @@ def _assert_rejected(
     service: DataSourceService,
     name: str,
     username: str | None,
-    env_name: str,
+    password: str,
     database_name: str = SAME_DATABASE,
 ) -> None:
     with pytest.raises(DataSourceRejected) as caught:
@@ -341,7 +329,7 @@ def _assert_rejected(
                 port=5432,
                 database_name=database_name,
                 username=username or "",
-                credential_reference=f"env:{env_name}",
+                password=SecretStr(password),
             )
         )
     assert caught.value.code == "catalog_role_forbidden"

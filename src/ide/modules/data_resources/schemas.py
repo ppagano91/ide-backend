@@ -1,11 +1,14 @@
 """Request and response models for discovery and resource registration."""
 
+import re
 from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ide.modules.data_resources.policy import IDENTIFIER
+
+_LANGUAGE = re.compile(r"^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$")
 
 Outcome = Literal["valid", "not_found", "incompatible", "unavailable"]
 
@@ -59,6 +62,58 @@ class DataResourceVerification(DataResourceResponse):
     """Verification outcome. ``unavailable`` keeps the previous conclusive status."""
 
     outcome: Outcome
+
+
+class ColumnConfigUpdate(BaseModel):
+    """Presentation preferences for one existing column. The name stays in the path."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    display_names: dict[str, str] | None
+    display_order: int | None
+    is_visible: bool
+    is_editable: bool
+    is_required: bool | None
+    is_primary_geometry: bool
+
+    @field_validator("display_names")
+    @classmethod
+    def labels(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is None:
+            return None
+        if not value or len(value) > 8:
+            raise ValueError("Display names must contain between 1 and 8 labels.")
+        cleaned: dict[str, str] = {}
+        for language, label in value.items():
+            if _LANGUAGE.fullmatch(language) is None:
+                raise ValueError("A display name language is not a short language code.")
+            text = label.strip()
+            if not text or len(text) > 128:
+                raise ValueError("A display name must contain between 1 and 128 characters.")
+            cleaned[language] = text
+        return cleaned
+
+    @field_validator("display_order")
+    @classmethod
+    def positive_order(cls, value: int | None) -> int | None:
+        if value is not None and (value < 1 or value > 10000):
+            raise ValueError("Display order must be between 1 and 10000.")
+        return value
+
+
+class DisplaySridUpdate(BaseModel):
+    """Display SRID preference. Null clears it and does not transform geometries."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    display_srid: int | None
+
+    @field_validator("display_srid")
+    @classmethod
+    def known_integer_srid(cls, value: int | None) -> int | None:
+        if value is not None and (value <= 0 or value > 2_147_483_647):
+            raise ValueError("The display SRID must be a positive integer.")
+        return value
 
 
 class SchemaPage(BaseModel):
@@ -133,3 +188,41 @@ class DiscoveredRelationDetail(BaseModel):
     primary_key: KeyResponse | None
     foreign_keys: list[ForeignKeyResponse]
     geometries: list[GeometryResponse]
+
+
+class ResourceColumnResponse(BaseModel):
+    """Live PostgreSQL metadata plus presentation preferences.
+
+    Missing preferences use the catalog defaults and do not insert a row.
+    ``is_visible`` is not an access-control decision. ``is_editable`` and
+    ``is_required`` do not change PostgreSQL privileges or nullability.
+    ``geometry.srid`` is the source SRID. The resource ``display_srid`` is separate.
+    """
+
+    name: str
+    data_type: str
+    ordinal: int
+    nullable: bool
+    default_value: str | None
+    generated: bool
+    identity: Literal["always", "by_default"] | None
+    in_primary_key: bool
+    in_foreign_key: bool
+    geometry: GeometryResponse | None
+    display_names: dict[str, str] | None
+    display_order: int | None
+    is_visible: bool
+    is_editable: bool
+    is_required: bool | None
+    is_primary_geometry: bool
+    structurally_editable: bool
+    configured: bool
+
+
+class ResourceColumnPage(BaseModel):
+    """Columns of one registered resource, in physical order."""
+
+    resource_id: int
+    object_type: str
+    display_srid: int | None
+    columns: list[ResourceColumnResponse]

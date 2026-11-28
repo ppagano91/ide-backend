@@ -1,8 +1,7 @@
-"""Resolve a credential reference without returning it to an API client.
+"""Store data-source credentials as AES-GCM files.
 
-``env:NAME`` reads a deployment variable. ``local:`` reads a file encrypted
-with AES-GCM. The master key is supplied by the process and is never stored
-beside the ciphertext.
+The master key is supplied by the process. It is never written beside the
+ciphertext, and this module does not create a replacement key.
 """
 
 import base64
@@ -10,67 +9,44 @@ import os
 import re
 import secrets
 from pathlib import Path
+from typing import Protocol
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-_REFERENCE = re.compile(r"^[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9_./:-]{1,200}$")
-_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
 _LOCAL_TOKEN = re.compile(r"^[0-9a-f]{32}$")
 _HEADER = b"IDE1"
 
 
 class CredentialUnavailable(Exception):
-    """The reference is missing or the configured provider cannot read it."""
+    """The reference is missing or is not a local ciphertext."""
 
 
 class MasterKeyUnavailable(CredentialUnavailable):
-    """The local store has no master key or no directory."""
+    """The encrypted store has no master key or no directory."""
 
 
 class MasterKeyInvalid(CredentialUnavailable):
     """The ciphertext cannot be opened with the configured master key."""
 
 
-def reference_is_well_formed(reference: str | None) -> bool:
-    """Return whether a stored reference is a pointer rather than a secret."""
-    if reference is None:
-        return True
-    return _REFERENCE.fullmatch(reference) is not None
-
-
-class EnvSecretResolver:
-    """Read ``env:NAME`` from the process environment."""
-
-    def resolve(self, reference: str | None) -> str:
-        """Return the secret for a reference. The result must not be logged."""
-        if reference is None or not reference_is_well_formed(reference):
-            raise CredentialUnavailable
-        scheme, _, name = reference.partition(":")
-        if scheme != "env" or _ENV_NAME.fullmatch(name) is None:
-            raise CredentialUnavailable
-        value = os.environ.get(name)
-        if value is None or value == "":
-            raise CredentialUnavailable
-        return value
-
-    def put(self, secret: str) -> str:
-        """Environment references are not created by the API."""
-        del secret
-        raise CredentialUnavailable
-
-    def replace(self, reference: str, secret: str) -> str:
-        """Environment references are not rewritten by the API."""
-        del reference, secret
-        raise CredentialUnavailable
-
-    def delete(self, reference: str | None) -> None:
-        """Leave deployment variables untouched."""
-        del reference
+class SecretStore(Protocol):
+    """Create, read, replace, and delete a credential without returning it to clients."""
 
     def ensure_writable(self) -> None:
-        """The environment provider does not accept API passwords."""
-        raise MasterKeyUnavailable
+        """Reject a write before a ciphertext or a catalog row is created."""
+
+    def put(self, secret: str) -> str:
+        """Store a new secret and return its ``local:`` reference."""
+
+    def replace(self, reference: str, secret: str) -> str:
+        """Overwrite one stored secret. The reference stays the same."""
+
+    def resolve(self, reference: str | None) -> str:
+        """Return a secret for internal use. The plaintext must not be logged."""
+
+    def delete(self, reference: str | None) -> None:
+        """Remove a stored secret. A missing file is already gone."""
 
 
 class LocalEncryptedStore:
@@ -81,6 +57,9 @@ class LocalEncryptedStore:
             raise MasterKeyUnavailable
         self._directory = directory
         self._aes = AESGCM(master_key)
+
+    def ensure_writable(self) -> None:
+        """The store was opened with a key and a directory."""
 
     def put(self, secret: str) -> str:
         """Store a new secret and return its reference."""
@@ -138,55 +117,35 @@ class LocalEncryptedStore:
         return token
 
 
-class CompositeSecretStore:
-    """Dispatch ``env:`` and ``local:`` references. API passwords use ``local:``."""
-
-    def __init__(self, local: LocalEncryptedStore | None) -> None:
-        self._env = EnvSecretResolver()
-        self._local = local
+class UnavailableSecretStore:
+    """Fail closed when the master key or the directory is not configured."""
 
     def ensure_writable(self) -> None:
-        """Reject a password before any ciphertext or catalog row is created."""
-        if self._local is None:
-            raise MasterKeyUnavailable
+        raise MasterKeyUnavailable
 
     def put(self, secret: str) -> str:
-        self.ensure_writable()
-        assert self._local is not None
-        return self._local.put(secret)
+        del secret
+        raise MasterKeyUnavailable
 
     def replace(self, reference: str, secret: str) -> str:
-        self.ensure_writable()
-        assert self._local is not None
-        if not reference.startswith("local:"):
-            raise CredentialUnavailable
-        return self._local.replace(reference, secret)
+        del reference, secret
+        raise MasterKeyUnavailable
 
     def resolve(self, reference: str | None) -> str:
-        scheme, _, _name = (reference or "").partition(":")
-        if scheme == "env":
-            return self._env.resolve(reference)
-        if scheme == "local":
-            if self._local is None:
-                raise MasterKeyUnavailable
-            return self._local.resolve(reference)
-        raise CredentialUnavailable
+        del reference
+        raise MasterKeyUnavailable
 
     def delete(self, reference: str | None) -> None:
-        if reference is None or not reference.startswith("local:"):
-            return
-        if self._local is None:
-            return
-        self._local.delete(reference)
+        del reference
 
 
-def build_secret_store(master_key: str | None, directory: str | None) -> CompositeSecretStore:
-    """Open the local store when both the key and the directory are configured."""
+def build_secret_store(master_key: str | None, directory: str | None) -> SecretStore:
+    """Open the encrypted store when both the key and the directory are configured."""
     if not master_key or not directory:
-        return CompositeSecretStore(None)
+        return UnavailableSecretStore()
     padded = master_key + "=" * (-len(master_key) % 4)
     try:
         raw = base64.urlsafe_b64decode(padded)
     except Exception as exc:
         raise MasterKeyUnavailable from exc
-    return CompositeSecretStore(LocalEncryptedStore(Path(directory), raw))
+    return LocalEncryptedStore(Path(directory), raw)

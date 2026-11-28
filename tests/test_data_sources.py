@@ -23,10 +23,9 @@ from ide.modules.data_sources.privileges import PrivilegeRejected, search_path_i
 from ide.modules.data_sources.router import get_data_source_service
 from ide.modules.data_sources.schemas import DataSourceCreate
 from ide.modules.data_sources.secrets import (
-    CompositeSecretStore,
     CredentialUnavailable,
-    EnvSecretResolver,
     LocalEncryptedStore,
+    build_secret_store,
 )
 from ide.modules.data_sources.service import DataSourceRejected, DataSourceService, InternalCatalog
 from test_auth import JWK_A, _claims, _settings, _token
@@ -110,27 +109,6 @@ class MemoryRepository:
         return self.schemas.pop((source_id, schema_name), None) is not None
 
 
-class FakeSecrets:
-    def resolve(self, reference: str | None) -> str:
-        if reference == "env:POSTGIS_PASSWORD":
-            return SECRET
-        raise CredentialUnavailable
-
-    def put(self, secret: str) -> str:
-        del secret
-        raise CredentialUnavailable
-
-    def replace(self, reference: str, secret: str) -> str:
-        del reference, secret
-        raise CredentialUnavailable
-
-    def delete(self, reference: str | None) -> None:
-        del reference
-
-    def ensure_writable(self) -> None:
-        raise CredentialUnavailable
-
-
 class FakeProbe:
     def __init__(self) -> None:
         self.calls: list[dict[str, object]] = []
@@ -162,20 +140,19 @@ def _body(**overrides: object) -> dict[str, object]:
         "port": 5432,
         "database_name": "geo",
         "username": "reader",
-        "credential_reference": "env:POSTGIS_PASSWORD",
+        "password": SECRET,
     }
     payload.update(overrides)
     return payload
 
 
 @pytest.fixture
-def api(tmp_path, monkeypatch) -> Iterator[tuple[TestClient, MemoryRepository, FakeProbe]]:
-    monkeypatch.setenv("POSTGIS_PASSWORD", SECRET)
+def api(tmp_path) -> Iterator[tuple[TestClient, MemoryRepository, FakeProbe]]:
     settings = _settings(data_source_allowed_targets=ALLOWED)
     application = create_app(settings)
     repository = MemoryRepository()
     probe = FakeProbe()
-    store = CompositeSecretStore(LocalEncryptedStore(tmp_path, bytes(range(32))))
+    store = LocalEncryptedStore(tmp_path, bytes(range(32)))
     repository.secrets = store  # type: ignore[attr-defined]
     repository.secret_dir = tmp_path  # type: ignore[attr-defined]
     application.state.jwks_client = JwksClient(
@@ -228,7 +205,8 @@ def test_register_lists_gets_updates_and_deletes(api) -> None:
     body = created.json()
     assert body["is_active"] is False
     assert body["host"] == "203.0.113.10"
-    assert body["credential_reference"] == "env:POSTGIS_PASSWORD"
+    assert body["credential_reference"].startswith("local:")
+    assert "password" not in body
     assert SECRET not in created.text
     assert probe.calls == []
     source_id = body["id"]
@@ -328,7 +306,7 @@ def test_password_is_stored_and_absent_from_the_response(api, caplog) -> None:
     with caplog.at_level("DEBUG"):
         response = test_client.post(
             "/api/v1/data-sources",
-            json=_body(password=SECRET, credential_reference=None),
+            json=_body(),
             headers=_auth(),
         )
     assert response.status_code == 201
@@ -410,15 +388,12 @@ def test_verify_and_activation_are_explicit(api) -> None:
 
 
 def test_enable_without_a_resolvable_credential_is_rejected(api) -> None:
-    test_client, _repository, probe = api
+    test_client, repository, probe = api
     headers = _auth()
-    created = test_client.post(
-        "/api/v1/data-sources",
-        json=_body(credential_reference=None),
-        headers=headers,
-    )
+    created = test_client.post("/api/v1/data-sources", json=_body(), headers=headers)
     assert created.status_code == 201
     source_id = created.json()["id"]
+    repository.rows[source_id].credential_reference = "env:POSTGIS_PASSWORD"
     response = test_client.patch(
         f"/api/v1/data-sources/{source_id}/status",
         json={"is_active": True},
@@ -440,15 +415,18 @@ def test_source_with_resources_cannot_be_deleted(api) -> None:
     assert test_client.get(f"/api/v1/data-sources/{source_id}", headers=headers).status_code == 200
 
 
-def test_malformed_reference_is_rejected(api) -> None:
-    test_client, _repository, _probe = api
+def test_environment_reference_is_rejected(api) -> None:
+    test_client, repository, probe = api
     response = test_client.post(
         "/api/v1/data-sources",
-        json=_body(credential_reference=SECRET),
+        json=_body(credential_reference="env:POSTGIS_PASSWORD"),
         headers=_auth(),
     )
     assert response.status_code == 422
     assert SECRET not in response.text
+    assert "env:POSTGIS_PASSWORD" not in response.text
+    assert repository.rows == {}
+    assert probe.calls == []
 
 
 def test_one_failed_check_leaves_the_other_source_unchanged(api) -> None:
@@ -588,7 +566,7 @@ def test_replacing_a_credential_disables_the_source_and_removes_the_old_secret(a
     headers = _auth()
     created = test_client.post(
         "/api/v1/data-sources",
-        json=_body(password=SECRET, credential_reference=None),
+        json=_body(),
         headers=headers,
     ).json()
     source_id = created["id"]
@@ -613,7 +591,7 @@ def test_replacing_a_credential_disables_the_source_and_removes_the_old_secret(a
 def test_a_failed_registration_does_not_keep_the_secret(api) -> None:
     test_client, repository, _probe = api
     headers = _auth()
-    payload = _body(password=SECRET, credential_reference=None)
+    payload = _body()
     created = test_client.post("/api/v1/data-sources", json=payload, headers=headers)
     assert created.status_code == 201
     rejected = test_client.post("/api/v1/data-sources", json=payload, headers=headers)
@@ -669,7 +647,7 @@ def test_registration_with_a_password_requires_a_configured_store() -> None:
     service = DataSourceService(
         MemoryRepository(),  # type: ignore[arg-type]
         DestinationPolicy.from_entries(("203.0.113.10:5432",)),
-        EnvSecretResolver(),
+        build_secret_store(None, None),
         FakeProbe(),  # type: ignore[arg-type]
         InternalCatalog("127.0.0.1", 5432, "ide", "postgres"),
     )
@@ -692,7 +670,7 @@ def test_verify_reports_when_the_master_key_cannot_open_the_secret(tmp_path) -> 
     service = DataSourceService(
         repository,  # type: ignore[arg-type]
         DestinationPolicy.from_entries(("203.0.113.10:5432",)),
-        CompositeSecretStore(LocalEncryptedStore(tmp_path, bytes(range(32)))),
+        LocalEncryptedStore(tmp_path, bytes(range(32))),
         FakeProbe(),  # type: ignore[arg-type]
         InternalCatalog("127.0.0.1", 5432, "ide", "postgres"),
     )
@@ -710,7 +688,7 @@ def test_verify_reports_when_the_master_key_cannot_open_the_secret(tmp_path) -> 
     wrong = DataSourceService(
         repository,  # type: ignore[arg-type]
         DestinationPolicy.from_entries(("203.0.113.10:5432",)),
-        CompositeSecretStore(LocalEncryptedStore(tmp_path, bytes(range(1, 33)))),
+        LocalEncryptedStore(tmp_path, bytes(range(1, 33))),
         probe,  # type: ignore[arg-type]
         InternalCatalog("127.0.0.1", 5432, "ide", "postgres"),
     )
@@ -718,3 +696,81 @@ def test_verify_reports_when_the_master_key_cannot_open_the_secret(tmp_path) -> 
         wrong.verify(created.id)
     assert rejected.value.code == "master_key_invalid"
     assert probe.calls == []
+
+
+def test_json_allow_list_accepts_only_the_configured_endpoint(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("IDE_DATA_SOURCE_ALLOWED_TARGETS", '["127.0.0.1:5432"]')
+    settings = _settings(
+        secret_master_key="AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        secret_store_dir=str(tmp_path),
+    )
+    assert settings.data_source_allowed_targets == ("127.0.0.1:5432",)
+    application = create_app(settings)
+    repository = MemoryRepository()
+    probe = FakeProbe()
+    store = LocalEncryptedStore(tmp_path, bytes(range(32)))
+    repository.secret_dir = tmp_path  # type: ignore[attr-defined]
+    application.state.jwks_client = JwksClient(
+        "https://idp.example/realms/ide/protocol/openid-connect/certs",
+        timeout_seconds=1,
+        cache_seconds=300,
+        transport=JwksEndpoint().transport(),
+    )
+    service = DataSourceService(
+        repository,  # type: ignore[arg-type]
+        DestinationPolicy.from_entries(settings.data_source_allowed_targets),
+        store,
+        probe,  # type: ignore[arg-type]
+        InternalCatalog.from_url(settings.database_url.get_secret_value()),
+    )
+    application.dependency_overrides[get_data_source_service] = lambda: service
+    headers = _auth()
+    with TestClient(application) as test_client:
+        wrong_port = test_client.post(
+            "/api/v1/data-sources",
+            json=_body(name="wrong-port", host="127.0.0.1", port=5433),
+            headers=headers,
+        )
+        other_address = test_client.post(
+            "/api/v1/data-sources",
+            json=_body(name="other-address", host="203.0.113.50"),
+            headers=headers,
+        )
+        hostname = test_client.post(
+            "/api/v1/data-sources",
+            json=_body(name="hostname", host="localhost"),
+            headers=headers,
+        )
+        assert wrong_port.status_code == 422
+        assert wrong_port.json()["error"]["code"] == "destination_not_allowed"
+        assert other_address.json()["error"]["code"] == "destination_not_allowed"
+        assert hostname.json()["error"]["code"] == "destination_not_allowed"
+        assert list(tmp_path.glob("*.bin")) == []
+        assert repository.rows == {}
+
+        created = test_client.post(
+            "/api/v1/data-sources",
+            json=_body(name="loopback", host="127.0.0.1", database_name="geo"),
+            headers=headers,
+        )
+        assert created.status_code == 201
+        assert created.json()["host"] == "127.0.0.1"
+        assert SECRET not in created.text
+        assert len(list(tmp_path.glob("*.bin"))) == 1
+
+        probe.privilege_rejected = True
+        blocked = test_client.post(
+            "/api/v1/data-sources",
+            json=_body(name="catalog-database", host="127.0.0.1", database_name="ide_test"),
+            headers=headers,
+        )
+        assert blocked.status_code == 422
+        assert blocked.json()["error"]["code"] == "catalog_role_forbidden"
+        assert len(list(tmp_path.glob("*.bin"))) == 1
+
+    monkeypatch.setenv("IDE_DATA_SOURCE_ALLOWED_TARGETS", "[]")
+    empty = _settings()
+    assert empty.data_source_allowed_targets == ()
+    closed = DestinationPolicy.from_entries(empty.data_source_allowed_targets)
+    with pytest.raises(DestinationNotAllowed):
+        closed.authorize("127.0.0.1", 5432)

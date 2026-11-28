@@ -21,8 +21,9 @@ from ide.modules.data_resources.introspection import (
     KeyFact,
     PrivilegeRejected,
     RelationDetail,
+    SpatialCatalogUnavailable,
 )
-from ide.modules.data_resources.models import DataResource
+from ide.modules.data_resources.models import DataResource, DataResourceColumn
 from ide.modules.data_resources.router import get_data_resource_service
 from ide.modules.data_resources.service import DataResourceService
 from ide.modules.data_sources.destinations import DestinationPolicy
@@ -42,8 +43,10 @@ class MemoryRepository:
     def __init__(self) -> None:
         self.sources: dict[int, DataSource] = {}
         self.rows: dict[int, DataResource] = {}
+        self.columns: dict[tuple[int, str], DataResourceColumn] = {}
         self.enabled: dict[int, set[str]] = {}
         self._next = 1
+        self._next_column = 1
         self.fail_insert = False
 
     def list_resources(
@@ -104,13 +107,48 @@ class MemoryRepository:
         self.sources[source.id] = source
         return source
 
+    def list_columns(self, resource_id: int) -> list[DataResourceColumn]:
+        return [self.columns[key] for key in sorted(self.columns) if key[0] == resource_id]
+
+    def get_column(self, resource_id: int, column_name: str) -> DataResourceColumn | None:
+        return self.columns.get((resource_id, column_name))
+
+    def primary_geometry(self, resource_id: int) -> DataResourceColumn | None:
+        for key, row in self.columns.items():
+            if key[0] == resource_id and row.is_primary_geometry:
+                return row
+        return None
+
+    def add_column(self, column: DataResourceColumn) -> DataResourceColumn:
+        if self.primary_geometry(column.resource_id) and column.is_primary_geometry:
+            raise IntegrityError("insert", {}, Exception("primary geometry"))
+        now = datetime.now(UTC)
+        column.id = self._next_column
+        column.created_at = now
+        column.updated_at = now
+        self.columns[(column.resource_id, column.column_name)] = column
+        self._next_column += 1
+        return column
+
+    def save_column(self, column: DataResourceColumn) -> DataResourceColumn:
+        current = self.primary_geometry(column.resource_id)
+        if (
+            current is not None
+            and current.column_name != column.column_name
+            and column.is_primary_geometry
+        ):
+            raise IntegrityError("update", {}, Exception("primary geometry"))
+        column.updated_at = datetime.now(UTC)
+        self.columns[(column.resource_id, column.column_name)] = column
+        return column
+
     def enabled_schema_names(self, source_id: int) -> list[str]:
         return sorted(self.enabled.get(source_id, set()))
 
 
 class FakeSecrets:
     def resolve(self, reference: str | None) -> str:
-        if reference == "env:POSTGIS_PASSWORD":
+        if reference == "local:" + "ab" * 16:
             return SECRET
         raise CredentialUnavailable
 
@@ -122,6 +160,8 @@ class FakeIntrospector:
         self.error: Exception | None = None
         self.missing: set[str] = set()
         self.kind = "TABLE"
+        self.spatial_catalog = True
+        self.known_srids = {4326}
 
     def list_schemas(self, **kwargs: object) -> tuple[list[str], int]:
         self._touch("schemas", kwargs)
@@ -155,6 +195,16 @@ class FakeIntrospector:
                 foreign_keys=(),
                 geometries=(),
             )
+        if name == "parcel_summary":
+            return RelationDetail(
+                schema_name="gis",
+                object_name="parcel_summary",
+                object_type="MATERIALIZED_VIEW",
+                columns=(detail.columns[0],),
+                primary_key=None,
+                foreign_keys=(),
+                geometries=(),
+            )
         return RelationDetail(
             schema_name=detail.schema_name,
             object_name=name,
@@ -164,6 +214,12 @@ class FakeIntrospector:
             foreign_keys=detail.foreign_keys,
             geometries=detail.geometries,
         )
+
+    def spatial_reference_exists(self, **kwargs: object) -> bool:
+        self._touch("srid", kwargs)
+        if not self.spatial_catalog:
+            raise SpatialCatalogUnavailable
+        return int(kwargs["srid"]) in self.known_srids  # type: ignore[arg-type]
 
     def _touch(self, operation: str, kwargs: dict[str, object]) -> None:
         self.calls.append(operation)
@@ -192,6 +248,8 @@ def _parcels() -> RelationDetail:
             ColumnFact("name", "text", True, 3),
             ColumnFact("geom", "geometry(Point,4326)", False, 4),
             ColumnFact("loose", "geometry", True, 5),
+            ColumnFact("code", "integer", False, 6, None, False, "always"),
+            ColumnFact("title", "text", True, 7, None, True, None),
         ),
         primary_key=KeyFact("parcels_pkey", ("country_code", "local_id")),
         foreign_keys=(),
@@ -234,7 +292,7 @@ def _source(**overrides: object) -> DataSource:
         port=5432,
         database_name="geo",
         username="reader",
-        credential_reference="env:POSTGIS_PASSWORD",
+        credential_reference="local:" + "ab" * 16,
         is_active=True,
     )
     source.id = 1
@@ -595,3 +653,269 @@ def test_internal_catalog_and_inactive_verification_do_not_connect(api) -> None:
     assert discovered.status_code == 200
     assert discovered.json()["items"] == ["gis"]
     assert introspector.calls == ["describe", "schemas"]
+
+
+def _register(test_client: TestClient, name: str = "parcels") -> int:
+    response = test_client.post(
+        "/api/v1/data-resources",
+        json={"source_id": 1, "schema_name": "gis", "object_name": name},
+        headers=_auth(MANAGE_ROLE),
+    )
+    assert response.status_code == 201
+    return int(response.json()["id"])
+
+
+def _config(**overrides: object) -> dict[str, object]:
+    body: dict[str, object] = {
+        "display_names": {"es": "Nombre"},
+        "display_order": 2,
+        "is_visible": True,
+        "is_editable": False,
+        "is_required": None,
+        "is_primary_geometry": False,
+    }
+    body.update(overrides)
+    return body
+
+
+def test_unconfigured_columns_use_defaults_and_live_structure(api) -> None:
+    test_client, repository, introspector = api
+    resource_id = _register(test_client)
+    assert repository.rows[resource_id].is_active is False
+    listed = test_client.get(
+        f"/api/v1/data-resources/{resource_id}/columns",
+        headers=_auth(DISCOVER_ROLE),
+    )
+    assert listed.status_code == 200
+    body = listed.json()
+    assert body["display_srid"] is None
+    assert body["object_type"] == "TABLE"
+    columns = {column["name"]: column for column in body["columns"]}
+    assert columns["country_code"]["in_primary_key"] is True
+    assert columns["local_id"]["in_primary_key"] is True
+    assert columns["name"]["in_primary_key"] is False
+    assert columns["name"]["nullable"] is True
+    assert columns["name"]["configured"] is False
+    assert columns["name"]["is_visible"] is True
+    assert columns["name"]["is_editable"] is False
+    assert columns["name"]["is_required"] is None
+    assert columns["name"]["is_primary_geometry"] is False
+    assert columns["name"]["structurally_editable"] is True
+    assert columns["geom"]["geometry"]["srid"] == 4326
+    assert columns["geom"]["geometry"]["storage"] == "geometry"
+    assert columns["loose"]["geometry"]["srid"] is None
+    assert columns["code"]["identity"] == "always"
+    assert columns["code"]["structurally_editable"] is False
+    assert columns["title"]["generated"] is True
+    assert columns["title"]["structurally_editable"] is False
+    assert repository.columns == {}
+    owners_id = _register(test_client, "owners")
+    owners = test_client.get(
+        f"/api/v1/data-resources/{owners_id}/columns",
+        headers=_auth(DISCOVER_ROLE),
+    )
+    owner_columns = {column["name"]: column for column in owners.json()["columns"]}
+    assert owner_columns["owner_id"]["in_primary_key"] is True
+    assert owner_columns["country_code"]["in_foreign_key"] is True
+    assert owner_columns["local_id"]["in_foreign_key"] is True
+    assert owner_columns["owner_id"]["in_foreign_key"] is False
+    assert introspector.calls == ["describe", "describe", "describe", "describe"]
+
+
+def test_column_preferences_do_not_change_postgresql_structure(api) -> None:
+    test_client, repository, _introspector = api
+    resource_id = _register(test_client)
+    headers = _auth(MANAGE_ROLE)
+    updated = test_client.put(
+        f"/api/v1/data-resources/{resource_id}/columns/name/config",
+        json=_config(
+            display_names={"es": "Nombre", "en": "Name"},
+            display_order=3,
+            is_visible=False,
+            is_editable=True,
+            is_required=True,
+        ),
+        headers=headers,
+    )
+    assert updated.status_code == 200
+    body = updated.json()
+    assert body["display_names"] == {"es": "Nombre", "en": "Name"}
+    assert body["display_order"] == 3
+    assert body["is_visible"] is False
+    assert body["is_editable"] is True
+    assert body["is_required"] is True
+    assert body["nullable"] is True
+    assert body["configured"] is True
+    assert body["name"] == "name"
+    listed = test_client.get(
+        f"/api/v1/data-resources/{resource_id}/columns",
+        headers=_auth(DISCOVER_ROLE),
+    )
+    visible = {column["name"]: column for column in listed.json()["columns"]}
+    assert "name" in visible
+    assert visible["name"]["is_visible"] is False
+    assert len(repository.columns) == 1
+    stored = repository.get_column(resource_id, "name")
+    assert stored is not None
+    assert stored.column_name == "name"
+
+
+def test_missing_and_unsafe_columns_are_rejected(api) -> None:
+    test_client, repository, introspector = api
+    resource_id = _register(test_client)
+    headers = _auth(MANAGE_ROLE)
+    missing = test_client.put(
+        f"/api/v1/data-resources/{resource_id}/columns/absent/config",
+        json=_config(),
+        headers=headers,
+    )
+    generated = test_client.put(
+        f"/api/v1/data-resources/{resource_id}/columns/title/config",
+        json=_config(is_editable=True),
+        headers=headers,
+    )
+    identity = test_client.put(
+        f"/api/v1/data-resources/{resource_id}/columns/code/config",
+        json=_config(is_editable=True),
+        headers=headers,
+    )
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "column_not_found"
+    assert generated.json()["error"]["code"] == "column_not_editable"
+    assert identity.json()["error"]["code"] == "column_not_editable"
+    assert repository.columns == {}
+    assert introspector.calls == ["describe", "describe", "describe", "describe"]
+
+
+def test_one_spatial_column_can_be_the_primary_geometry(api) -> None:
+    test_client, repository, _introspector = api
+    resource_id = _register(test_client)
+    headers = _auth(MANAGE_ROLE)
+    attribute = test_client.put(
+        f"/api/v1/data-resources/{resource_id}/columns/name/config",
+        json=_config(is_primary_geometry=True),
+        headers=headers,
+    )
+    first = test_client.put(
+        f"/api/v1/data-resources/{resource_id}/columns/geom/config",
+        json=_config(is_primary_geometry=True, is_editable=False),
+        headers=headers,
+    )
+    second = test_client.put(
+        f"/api/v1/data-resources/{resource_id}/columns/loose/config",
+        json=_config(is_primary_geometry=True, is_editable=False),
+        headers=headers,
+    )
+    assert attribute.status_code == 422
+    assert attribute.json()["error"]["code"] == "geometry_not_spatial"
+    assert first.status_code == 200
+    assert first.json()["is_primary_geometry"] is True
+    assert first.json()["geometry"]["srid"] == 4326
+    assert second.status_code == 409
+    assert second.json()["error"]["code"] == "primary_geometry_conflict"
+    assert repository.primary_geometry(resource_id).column_name == "geom"
+
+
+def test_views_cannot_be_marked_editable(api) -> None:
+    test_client, _repository, _introspector = api
+    headers = _auth(MANAGE_ROLE)
+    view_id = _register(test_client, "parcel_names")
+    summary_id = _register(test_client, "parcel_summary")
+    view = test_client.put(
+        f"/api/v1/data-resources/{view_id}/columns/name/config",
+        json=_config(is_editable=True),
+        headers=headers,
+    )
+    summary = test_client.put(
+        f"/api/v1/data-resources/{summary_id}/columns/country_code/config",
+        json=_config(is_editable=True),
+        headers=headers,
+    )
+    readable = test_client.put(
+        f"/api/v1/data-resources/{view_id}/columns/name/config",
+        json=_config(is_editable=False, is_visible=True),
+        headers=headers,
+    )
+    assert view.json()["error"]["code"] == "column_not_editable"
+    assert summary.json()["error"]["code"] == "column_not_editable"
+    assert readable.status_code == 200
+    assert readable.json()["structurally_editable"] is False
+    assert readable.json()["is_editable"] is False
+
+
+def test_display_srid_is_a_preference_checked_against_postgis(api) -> None:
+    test_client, repository, introspector = api
+    resource_id = _register(test_client)
+    headers = _auth(MANAGE_ROLE)
+    path = f"/api/v1/data-resources/{resource_id}/display-srid"
+    accepted = test_client.patch(path, json={"display_srid": 4326}, headers=headers)
+    unknown = test_client.patch(path, json={"display_srid": 999999}, headers=headers)
+    introspector.spatial_catalog = False
+    unavailable = test_client.patch(path, json={"display_srid": 3857}, headers=headers)
+    introspector.spatial_catalog = True
+    cleared = test_client.patch(path, json={"display_srid": None}, headers=headers)
+    invalid = test_client.patch(path, json={"display_srid": 0}, headers=headers)
+    assert accepted.status_code == 200
+    assert accepted.json()["display_srid"] == 4326
+    assert unknown.status_code == 422
+    assert unknown.json()["error"]["code"] == "srid_not_found"
+    assert unavailable.json()["error"]["code"] == "srid_unavailable"
+    assert cleared.status_code == 200
+    assert cleared.json()["display_srid"] is None
+    assert invalid.status_code == 422
+    assert invalid.json()["error"]["code"] == "validation_error"
+    assert repository.rows[resource_id].display_srid is None
+    assert introspector.calls.count("srid") == 3
+    listed = test_client.get(
+        f"/api/v1/data-resources/{resource_id}/columns",
+        headers=_auth(DISCOVER_ROLE),
+    )
+    assert listed.json()["display_srid"] is None
+    assert listed.json()["columns"][3]["geometry"]["srid"] == 4326
+
+
+def test_column_configuration_follows_source_and_resource_gates(api) -> None:
+    test_client, repository, introspector = api
+    missing = test_client.get("/api/v1/data-resources/9/columns", headers=_auth(DISCOVER_ROLE))
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "not_found"
+    resource_id = _register(test_client)
+    repository.sources[1] = _source(is_active=False)
+    inactive = test_client.get(
+        f"/api/v1/data-resources/{resource_id}/columns",
+        headers=_auth(DISCOVER_ROLE),
+    )
+    assert inactive.status_code == 409
+    assert inactive.json()["error"]["code"] == "source_inactive"
+    repository.sources[1] = _source()
+    repository.enabled[1] = set()
+    blocked = test_client.put(
+        f"/api/v1/data-resources/{resource_id}/columns/name/config",
+        json=_config(),
+        headers=_auth(MANAGE_ROLE),
+    )
+    assert blocked.status_code == 422
+    assert blocked.json()["error"]["code"] == "schema_not_allowed"
+    assert repository.columns == {}
+    repository.enabled[1] = {"gis"}
+    introspector.error = ConnectivityFailed()
+    failed = test_client.get(
+        f"/api/v1/data-resources/{resource_id}/columns",
+        headers=_auth(DISCOVER_ROLE),
+    )
+    assert failed.status_code == 422
+    assert failed.json()["error"]["code"] == "connectivity_failed"
+    assert repository.columns == {}
+    anonymous = test_client.get(f"/api/v1/data-resources/{resource_id}/columns")
+    assert anonymous.status_code == 401
+    discover_write = test_client.put(
+        f"/api/v1/data-resources/{resource_id}/columns/name/config",
+        json=_config(),
+        headers=_auth(DISCOVER_ROLE),
+    )
+    manage_read = test_client.get(
+        f"/api/v1/data-resources/{resource_id}/columns",
+        headers=_auth(MANAGE_ROLE),
+    )
+    assert discover_write.status_code == 403
+    assert manage_read.status_code == 403

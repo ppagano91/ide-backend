@@ -8,6 +8,7 @@ application database ``ide``.
 import os
 import secrets
 import string
+import tempfile
 from pathlib import Path
 
 import psycopg
@@ -18,10 +19,10 @@ from sqlalchemy.orm import Session
 
 from ide.modules.data_resources.introspection import PostgresIntrospector, PrivilegeRejected
 from ide.modules.data_resources.repository import DataResourceRepository
-from ide.modules.data_resources.schemas import DataResourceCreate
+from ide.modules.data_resources.schemas import ColumnConfigUpdate, DataResourceCreate
 from ide.modules.data_resources.service import DataResourceRejected, DataResourceService
 from ide.modules.data_sources.destinations import DestinationPolicy
-from ide.modules.data_sources.secrets import EnvSecretResolver
+from ide.modules.data_sources.secrets import LocalEncryptedStore
 from ide.modules.data_sources.service import InternalCatalog
 from test_catalog_move import _alembic
 from test_catalog_postgres import _local_database_url
@@ -34,7 +35,6 @@ pytestmark = pytest.mark.skipif(
 ROOT = Path(__file__).resolve().parents[1]
 TEST_DATABASE = "ide_discovery_test"
 READER_ROLE = "ide_geo_reader"
-SECRET_ENV = "IDE_DISCOVERY_TEST_PASSWORD"
 
 
 def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
@@ -45,8 +45,9 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
         pytest.fail("The disposable database must not be the application database.")
 
     password = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(32))
-    previous = os.environ.get(SECRET_ENV)
-    os.environ[SECRET_ENV] = password
+    secret_dir = tempfile.TemporaryDirectory()
+    secret_store = LocalEncryptedStore(Path(secret_dir.name), bytes(range(32)))
+    reference = secret_store.put(password)
     admin = source.set(database="postgres")
     target = source.set(database=TEST_DATABASE)
     admin_engine = create_engine(admin, isolation_level="AUTOCOMMIT", pool_pre_ping=True)
@@ -79,7 +80,7 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
                     {
                         "database": TEST_DATABASE,
                         "username": READER_ROLE,
-                        "reference": f"env:{SECRET_ENV}",
+                        "reference": reference,
                     },
                 ).scalar_one()
             )
@@ -94,7 +95,7 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
                 {"source_id": source_id},
             )
 
-        service, repository = _service(target_engine, source)
+        service, repository = _service(target_engine, source, secret_store)
         schemas, schema_total = service.list_schemas(source_id, limit=50, offset=0)
         assert schemas == ["gis"]
         assert schema_total == 1
@@ -124,6 +125,11 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
         assert geometries["area"].srid == 4326
         assert geometries["loose"].geometry_type is None
         assert geometries["loose"].srid is None
+        assert columns["label"].default_value is not None
+        assert "parcel" in columns["label"].default_value
+        assert columns["title"].generated is True
+        assert columns["title"].default_value is None
+        assert columns["code"].identity == "always"
         owners = service.describe(source_id, "gis", "owners")
         assert owners.foreign_keys[0].columns == ("country_code", "local_id")
         assert owners.foreign_keys[0].referenced_table == "parcels"
@@ -163,6 +169,72 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
         assert registered.validation_status == "VALID"
         assert registered.object_type == "TABLE"
         assert registered.display_srid is None
+        listing = service.list_columns(registered.id)
+        presented = {column.fact.name: column for column in listing.columns}
+        assert presented["country_code"].in_primary_key is True
+        assert presented["local_id"].in_primary_key is True
+        assert presented["name"].configured is False
+        assert presented["name"].is_visible is True
+        assert presented["geom"].geometry is not None
+        assert presented["geom"].geometry.srid == 4326
+        assert listing.resource.display_srid is None
+        configured = service.configure_column(
+            registered.id,
+            "geom",
+            ColumnConfigUpdate(
+                display_names={"es": "Geometría"},
+                display_order=1,
+                is_visible=True,
+                is_editable=False,
+                is_required=None,
+                is_primary_geometry=True,
+            ),
+        )
+        assert configured.is_primary_geometry is True
+        assert configured.display_names == {"es": "Geometría"}
+        with pytest.raises(DataResourceRejected) as not_spatial:
+            service.configure_column(
+                registered.id,
+                "name",
+                ColumnConfigUpdate(
+                    display_names=None,
+                    display_order=None,
+                    is_visible=True,
+                    is_editable=False,
+                    is_required=None,
+                    is_primary_geometry=True,
+                ),
+            )
+        assert not_spatial.value.code == "geometry_not_spatial"
+        displayed = service.set_display_srid(registered.id, 4326)
+        assert displayed.display_srid == 4326
+        with pytest.raises(DataResourceRejected) as unknown_srid:
+            service.set_display_srid(registered.id, 999999)
+        assert unknown_srid.value.code == "srid_not_found"
+        stored_resource = repository.get(registered.id)
+        assert stored_resource is not None
+        assert stored_resource.display_srid == 4326
+        view = service.register(
+            DataResourceCreate(
+                source_id=source_id,
+                schema_name="gis",
+                object_name="parcel_names",
+            )
+        )
+        with pytest.raises(DataResourceRejected) as view_edit:
+            service.configure_column(
+                view.id,
+                "name",
+                ColumnConfigUpdate(
+                    display_names=None,
+                    display_order=None,
+                    is_visible=True,
+                    is_editable=True,
+                    is_required=None,
+                    is_primary_geometry=False,
+                ),
+            )
+        assert view_edit.value.code == "column_not_editable"
         with pytest.raises(DataResourceRejected) as duplicate:
             service.register(
                 DataResourceCreate(source_id=source_id, schema_name="gis", object_name="parcels")
@@ -217,14 +289,13 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
             _drop_database(connection)
             connection.execute(text(f"DROP ROLE IF EXISTS {READER_ROLE}"))
         admin_engine.dispose()
-        if previous is None:
-            os.environ.pop(SECRET_ENV, None)
-        else:
-            os.environ[SECRET_ENV] = previous
+        secret_dir.cleanup()
 
 
 def _service(
-    engine: object, internal_url: object
+    engine: object,
+    internal_url: object,
+    secret_store: LocalEncryptedStore,
 ) -> tuple[DataResourceService, DataResourceRepository]:
     session = Session(engine)  # type: ignore[arg-type]
     repository = DataResourceRepository(session)
@@ -232,7 +303,7 @@ def _service(
     service = DataResourceService(
         repository,
         DestinationPolicy.from_entries(("127.0.0.1:5432", "127.0.0.1:1")),
-        EnvSecretResolver(),
+        secret_store,
         PostgresIntrospector(timeout_seconds=5, sslmode="disable"),
         InternalCatalog.from_url(rendered),
     )
@@ -252,6 +323,9 @@ def _prepare_geographic_database(connection: object, password: str) -> None:
             geom geometry(Point, 4326),
             area geography(Polygon, 4326),
             loose geometry,
+            label text DEFAULT 'parcel',
+            code integer GENERATED ALWAYS AS IDENTITY,
+            title text GENERATED ALWAYS AS (country_code || local_id::text) STORED,
             PRIMARY KEY (country_code, local_id)
         )
         """,
@@ -301,6 +375,8 @@ def _prepare_geographic_database(connection: object, password: str) -> None:
     grants = (
         f"GRANT CONNECT ON DATABASE {TEST_DATABASE} TO {READER_ROLE}",
         f"GRANT USAGE ON SCHEMA gis, secret TO {READER_ROLE}",
+        f"GRANT USAGE ON SCHEMA public TO {READER_ROLE}",
+        f"GRANT SELECT ON public.spatial_ref_sys TO {READER_ROLE}",
         f"GRANT SELECT ON ALL TABLES IN SCHEMA gis TO {READER_ROLE}",
         f"GRANT SELECT ON secret.hidden TO {READER_ROLE}",
     )

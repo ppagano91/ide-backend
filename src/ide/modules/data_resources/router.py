@@ -13,6 +13,7 @@ from ide.modules.auth.identity import AuthenticatedUser, Permission
 from ide.modules.data_resources.introspection import PostgresIntrospector
 from ide.modules.data_resources.repository import DataResourceRepository
 from ide.modules.data_resources.schemas import (
+    ColumnConfigUpdate,
     ColumnResponse,
     DataResourceCreate,
     DataResourcePage,
@@ -21,12 +22,19 @@ from ide.modules.data_resources.schemas import (
     DiscoveredRelationDetail,
     DiscoveredRelationPage,
     DiscoveredRelationResponse,
+    DisplaySridUpdate,
     ForeignKeyResponse,
     GeometryResponse,
     KeyResponse,
+    ResourceColumnPage,
+    ResourceColumnResponse,
     SchemaPage,
 )
-from ide.modules.data_resources.service import DataResourceRejected, DataResourceService
+from ide.modules.data_resources.service import (
+    DataResourceRejected,
+    DataResourceService,
+    PresentedColumn,
+)
 from ide.modules.data_sources.destinations import DestinationPolicy
 from ide.modules.data_sources.secrets import build_secret_store
 from ide.modules.data_sources.service import InternalCatalog
@@ -71,6 +79,32 @@ _ERRORS = {
         "The database role cannot be used for discovery.",
     ),
     "connectivity_failed": (422, "connectivity_failed", "The database could not be reached."),
+    "column_not_found": (404, "column_not_found", "The column does not exist on the relation."),
+    "primary_geometry_conflict": (
+        409,
+        "primary_geometry_conflict",
+        "Another column is already the primary geometry.",
+    ),
+    "geometry_not_spatial": (
+        422,
+        "geometry_not_spatial",
+        "Only a geometry or geography column can be the primary geometry.",
+    ),
+    "column_not_editable": (
+        422,
+        "column_not_editable",
+        "The column cannot be marked editable.",
+    ),
+    "srid_not_found": (
+        422,
+        "srid_not_found",
+        "The display SRID is not available in PostGIS.",
+    ),
+    "srid_unavailable": (
+        422,
+        "srid_unavailable",
+        "PostGIS spatial references are not available.",
+    ),
 }
 
 
@@ -238,6 +272,59 @@ def get_data_resource(
     return DataResourceResponse.model_validate(_call(lambda: service.get_registered(resource_id)))
 
 
+@router.get(
+    "/{resource_id}/columns",
+    response_model=ResourceColumnPage,
+    summary="Consultar columnas",
+)
+def list_resource_columns(
+    resource_id: Annotated[int, Path(ge=1)],
+    _: Annotated[AuthenticatedUser, Depends(_DISCOVER)],
+    service: Annotated[DataResourceService, Depends(get_data_resource_service)],
+) -> ResourceColumnPage:
+    """Read live column metadata and any stored presentation preferences."""
+    listing = _call(lambda: service.list_columns(resource_id))
+    return ResourceColumnPage(
+        resource_id=listing.resource.id,
+        object_type=listing.object_type,
+        display_srid=listing.resource.display_srid,
+        columns=[_column_response(column) for column in listing.columns],
+    )
+
+
+@router.put(
+    "/{resource_id}/columns/{column_name}/config",
+    response_model=ResourceColumnResponse,
+    summary="Configurar columna",
+)
+def configure_resource_column(
+    resource_id: Annotated[int, Path(ge=1)],
+    column_name: Annotated[str, Path(pattern=_NAME)],
+    payload: ColumnConfigUpdate,
+    _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
+    service: Annotated[DataResourceService, Depends(get_data_resource_service)],
+) -> ResourceColumnResponse:
+    """Store presentation preferences. The external column is not altered."""
+    column = _call(lambda: service.configure_column(resource_id, column_name, payload))
+    return _column_response(column)
+
+
+@router.patch(
+    "/{resource_id}/display-srid",
+    response_model=DataResourceResponse,
+    summary="Configurar SRID de visualización",
+)
+def update_display_srid(
+    resource_id: Annotated[int, Path(ge=1)],
+    payload: DisplaySridUpdate,
+    _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
+    service: Annotated[DataResourceService, Depends(get_data_resource_service)],
+) -> DataResourceResponse:
+    """Store a display SRID. Source geometry SRIDs stay unchanged."""
+    resource = _call(lambda: service.set_display_srid(resource_id, payload.display_srid))
+    return DataResourceResponse.model_validate(resource)
+
+
 @router.post(
     "/{resource_id}/verify",
     response_model=DataResourceVerification,
@@ -252,6 +339,38 @@ def verify_data_resource(
     resource, outcome = _call(lambda: service.verify(resource_id))
     body = DataResourceResponse.model_validate(resource).model_dump()
     return DataResourceVerification(outcome=outcome, **body)
+
+
+def _column_response(column: PresentedColumn) -> ResourceColumnResponse:
+    geometry = column.geometry
+    return ResourceColumnResponse(
+        name=column.fact.name,
+        data_type=column.fact.data_type,
+        ordinal=column.fact.ordinal,
+        nullable=column.fact.nullable,
+        default_value=column.fact.default_value,
+        generated=column.fact.generated,
+        identity=column.fact.identity,
+        in_primary_key=column.in_primary_key,
+        in_foreign_key=column.in_foreign_key,
+        geometry=None
+        if geometry is None
+        else GeometryResponse(
+            name=geometry.name,
+            storage=geometry.storage,
+            geometry_type=geometry.geometry_type,
+            srid=geometry.srid,
+            dimensions=geometry.dimensions,
+        ),
+        display_names=column.display_names,
+        display_order=column.display_order,
+        is_visible=column.is_visible,
+        is_editable=column.is_editable,
+        is_required=column.is_required,
+        is_primary_geometry=column.is_primary_geometry,
+        structurally_editable=column.structurally_editable,
+        configured=column.configured,
+    )
 
 
 def _call[T](action: Callable[[], T]) -> T:

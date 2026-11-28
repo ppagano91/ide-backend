@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from urllib.parse import urlsplit
 
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import ProgrammingError
@@ -30,10 +31,33 @@ pytestmark = pytest.mark.skipif(
 
 
 class _Secrets:
+    def __init__(self) -> None:
+        self._values: dict[str, str] = {}
+        self._next = 0
+
+    def ensure_writable(self) -> None:
+        return None
+
+    def put(self, secret: str) -> str:
+        self._next += 1
+        reference = f"local:{self._next:032x}"
+        self._values[reference] = secret
+        return reference
+
+    def replace(self, reference: str, secret: str) -> str:
+        if reference not in self._values:
+            raise CredentialUnavailable
+        self._values[reference] = secret
+        return reference
+
     def resolve(self, reference: str | None) -> str:
-        if reference == "env:POSTGIS_PASSWORD":
-            return "super-secret-value"
-        raise CredentialUnavailable
+        if reference is None or reference not in self._values:
+            raise CredentialUnavailable
+        return self._values[reference]
+
+    def delete(self, reference: str | None) -> None:
+        if reference is not None:
+            self._values.pop(reference, None)
 
 
 class _Probe:
@@ -110,10 +134,12 @@ def test_catalog_rejects_duplicate_names_and_sources_in_use(
             port=5432,
             database_name="geo",
             username="reader",
-            credential_reference="env:POSTGIS_PASSWORD",
+            password=SecretStr("stored-secret"),
         )
     )
     assert created.is_active is False
+    assert created.credential_reference is not None
+    assert created.credential_reference.startswith("local:")
     assert created.id > 0
     with pytest.raises(DataSourceRejected) as caught:
         service.create(
@@ -123,6 +149,7 @@ def test_catalog_rejects_duplicate_names_and_sources_in_use(
                 port=5432,
                 database_name="other",
                 username="reader",
+                password=SecretStr("other-secret"),
             )
         )
     assert caught.value.code == "name_conflict"

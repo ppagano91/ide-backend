@@ -23,6 +23,9 @@ def test_openapi_document_is_generated(client) -> None:
         "/api/v1/data-sources/{source_id}/resources/{schema_name}/{object_name}",
         "/api/v1/data-resources",
         "/api/v1/data-resources/{resource_id}",
+        "/api/v1/data-resources/{resource_id}/columns",
+        "/api/v1/data-resources/{resource_id}/columns/{column_name}/config",
+        "/api/v1/data-resources/{resource_id}/display-srid",
         "/api/v1/data-resources/{resource_id}/verify",
     }
     health = document["paths"]["/health"]["get"]
@@ -54,9 +57,19 @@ def test_openapi_document_is_generated(client) -> None:
     assert document["paths"]["/api/v1/data-resources"]["post"]["security"]
     assert document["paths"]["/api/v1/data-resources/{resource_id}"]["get"]["security"]
     assert document["paths"]["/api/v1/data-resources/{resource_id}/verify"]["post"]["security"]
+    assert document["paths"]["/api/v1/data-resources/{resource_id}/columns"]["get"]["security"]
+    column_config = "/api/v1/data-resources/{resource_id}/columns/{column_name}/config"
+    assert document["paths"][column_config]["put"]["security"]
+    assert document["paths"]["/api/v1/data-resources/{resource_id}/display-srid"]["patch"][
+        "security"
+    ]
     create_schema = document["components"]["schemas"]["DataSourceCreate"]["properties"]
     assert "password" in create_schema
-    assert "credential_reference" in create_schema
+    assert "credential_reference" not in create_schema
+    assert "password" in document["components"]["schemas"]["DataSourceCreate"]["required"]
+    update_schema = document["components"]["schemas"]["DataSourceUpdate"]["properties"]
+    assert "credential_reference" not in update_schema
+    assert "password" not in update_schema
     response_schema = document["components"]["schemas"]["DataSourceResponse"]["properties"]
     assert "password" not in response_schema
     resource_schema = document["components"]["schemas"]["DataResourceCreate"]["properties"]

@@ -7,7 +7,6 @@ import pytest
 
 from ide.modules.data_sources.secrets import (
     CredentialUnavailable,
-    EnvSecretResolver,
     LocalEncryptedStore,
     MasterKeyInvalid,
     MasterKeyUnavailable,
@@ -41,23 +40,17 @@ def test_a_wrong_or_missing_master_key_does_not_invent_a_new_one(tmp_path: Path)
     closed = build_secret_store(None, str(tmp_path))
     with pytest.raises(MasterKeyUnavailable):
         closed.put(SECRET)
+    with pytest.raises(MasterKeyUnavailable):
+        closed.resolve(reference)
     assert list(tmp_path.glob("*.bin"))
     encoded = base64.urlsafe_b64encode(_key()).decode()
     opened = build_secret_store(encoded, str(tmp_path))
     assert opened.resolve(reference) == SECRET
 
 
-def test_environment_references_keep_working_without_a_master_key(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("POSTGIS_PASSWORD", SECRET)
-    store = build_secret_store(None, None)
-    assert store.resolve("env:POSTGIS_PASSWORD") == SECRET
-    with pytest.raises(MasterKeyUnavailable):
-        store.ensure_writable()
-    EnvSecretResolver().delete("env:POSTGIS_PASSWORD")
-    assert store.resolve("env:POSTGIS_PASSWORD") == SECRET
-    store.delete("env:POSTGIS_PASSWORD")
-    assert store.resolve("env:POSTGIS_PASSWORD") == SECRET
+def test_environment_references_are_rejected(tmp_path: Path) -> None:
+    store = LocalEncryptedStore(tmp_path, _key())
     with pytest.raises(CredentialUnavailable):
-        store.resolve("env:MISSING_SECRET")
+        store.resolve("env:POSTGIS_PASSWORD")
+    store.delete("env:POSTGIS_PASSWORD")
+    assert list(tmp_path.glob("*.bin")) == []

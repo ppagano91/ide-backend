@@ -2,6 +2,7 @@
 
 import pytest
 from pydantic import SecretStr, ValidationError
+from pydantic_settings.exceptions import SettingsError
 
 from ide.core.config import Settings
 from ide.core.security import redact_sensitive_text
@@ -109,3 +110,17 @@ def test_master_key_is_optional_and_must_be_32_bytes() -> None:
     assert settings.secret_store_dir == "secrets"
     with pytest.raises(ValidationError):
         _settings(secret_master_key="not-a-key")
+
+
+def test_json_allow_list_keeps_only_the_listed_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("IDE_DATA_SOURCE_ALLOWED_TARGETS", '["127.0.0.1:5432"]')
+    settings = _settings()
+    assert settings.data_source_allowed_targets == ("127.0.0.1:5432",)
+
+
+def test_plain_target_text_is_rejected_before_the_allow_list_validator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("IDE_DATA_SOURCE_ALLOWED_TARGETS", "127.0.0.1:5432")
+    with pytest.raises(SettingsError):
+        _settings()

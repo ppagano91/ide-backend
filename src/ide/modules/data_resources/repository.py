@@ -4,7 +4,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ide.modules.registry import DataResource, DataSource, DataSourceSchema
+from ide.modules.registry import DataResource, DataResourceColumn, DataSource, DataSourceSchema
 
 
 class DataResourceRepository:
@@ -66,6 +66,41 @@ class DataResourceRepository:
         self._commit()
         self._session.refresh(source)
         return source
+
+    def list_columns(self, resource_id: int) -> list[DataResourceColumn]:
+        rows = self._session.scalars(
+            select(DataResourceColumn)
+            .where(DataResourceColumn.resource_id == resource_id)
+            .order_by(DataResourceColumn.column_name)
+        ).all()
+        return list(rows)
+
+    def get_column(self, resource_id: int, column_name: str) -> DataResourceColumn | None:
+        return self._session.scalar(
+            select(DataResourceColumn).where(
+                DataResourceColumn.resource_id == resource_id,
+                DataResourceColumn.column_name == column_name,
+            )
+        )
+
+    def primary_geometry(self, resource_id: int) -> DataResourceColumn | None:
+        return self._session.scalar(
+            select(DataResourceColumn).where(
+                DataResourceColumn.resource_id == resource_id,
+                DataResourceColumn.is_primary_geometry.is_(True),
+            )
+        )
+
+    def add_column(self, column: DataResourceColumn) -> DataResourceColumn:
+        self._session.add(column)
+        self._commit()
+        self._session.refresh(column)
+        return column
+
+    def save_column(self, column: DataResourceColumn) -> DataResourceColumn:
+        self._commit()
+        self._session.refresh(column)
+        return column
 
     def enabled_schema_names(self, source_id: int) -> list[str]:
         rows = self._session.scalars(

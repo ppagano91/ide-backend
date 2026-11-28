@@ -21,22 +21,15 @@ from ide.modules.data_sources.destinations import (
 from ide.modules.data_sources.models import DataSource, DataSourceSchema
 from ide.modules.data_sources.privileges import PrivilegeRejected
 from ide.modules.data_sources.repository import DataSourceRepository
-from ide.modules.data_sources.schemas import (
-    DataSourceCreate,
-    DataSourceUpdate,
-    normalized_reference,
-)
+from ide.modules.data_sources.schemas import DataSourceCreate, DataSourceUpdate
 from ide.modules.data_sources.secrets import (
-    CompositeSecretStore,
     CredentialUnavailable,
-    EnvSecretResolver,
     MasterKeyInvalid,
     MasterKeyUnavailable,
+    SecretStore,
 )
 
-_CONNECTION_FIELDS = frozenset(
-    {"host", "port", "database_name", "username", "credential_reference"}
-)
+_CONNECTION_FIELDS = frozenset({"host", "port", "database_name", "username"})
 
 
 class DataSourceRejected(Exception):
@@ -81,7 +74,7 @@ class DataSourceService:
         self,
         repository: DataSourceRepository,
         policy: DestinationPolicy,
-        secrets: EnvSecretResolver | CompositeSecretStore,
+        secrets: SecretStore,
         connectivity: PostgresConnectivity,
         catalog: InternalCatalog,
     ) -> None:
@@ -101,38 +94,28 @@ class DataSourceService:
         database_name = data.database_name.strip()
         username = data.username.strip()
         host = self._destination(data.host, data.port)
-        password = None if data.password is None else data.password.get_secret_value()
-        reference = _reference(data.credential_reference)
-        if password is not None:
-            self._require_store()
+        password = data.password.get_secret_value()
+        self._require_store()
         if self._catalog.matches(host, data.port, database_name):
-            if password is not None:
-                self._prove_password(host, data.port, database_name, username, password)
-            else:
-                self._prove(host, data.port, database_name, username, reference)
-        stored: str | None = None
-        if password is not None:
-            stored = self._secrets.put(password)
-            reference = stored
+            self._prove_password(host, data.port, database_name, username, password)
+        stored = self._secrets.put(password)
         source = DataSource(
             name=data.name.strip(),
             host=host,
             port=data.port,
             database_name=database_name,
             username=username,
-            credential_reference=reference,
+            credential_reference=stored,
             is_active=False,
         )
         try:
             return self._add(source)
         except DataSourceRejected:
-            if stored is not None:
-                self._secrets.delete(stored)
+            self._secrets.delete(stored)
             raise
 
     def update(self, source_id: int, data: DataSourceUpdate) -> DataSource:
         source = self._require(source_id)
-        previous = source.credential_reference
         changes = data.model_dump(exclude_unset=True)
         host = str(changes.get("host", source.host))
         port = int(changes.get("port", source.port))
@@ -140,8 +123,6 @@ class DataSourceService:
         if "host" in changes or "port" in changes or "database_name" in changes:
             host = self._destination(host, port)
             changes["host"] = host
-        if "credential_reference" in changes:
-            changes["credential_reference"] = _reference(changes["credential_reference"])
         for field in ("name", "database_name", "username"):
             if field in changes and isinstance(changes[field], str):
                 changes[field] = changes[field].strip()
@@ -154,18 +135,16 @@ class DataSourceService:
                 port,
                 database_name,
                 str(changes.get("username", source.username)),
-                changes.get("credential_reference", source.credential_reference),
+                source.credential_reference,
             )
         if _CONNECTION_FIELDS.intersection(changes) and source.is_active:
             source.is_active = False
         for field, value in changes.items():
             setattr(source, field, value)
         try:
-            saved = self._repository.save(source)
+            return self._repository.save(source)
         except IntegrityError as exc:
             raise DataSourceRejected("name_conflict") from exc
-        self._drop_replaced_secret(previous, saved.credential_reference)
-        return saved
 
     def replace_credential(self, source_id: int, password: str) -> DataSource:
         source = self._require(source_id)
@@ -340,12 +319,3 @@ class DataSourceService:
         if source is None:
             raise DataSourceRejected("not_found")
         return source
-
-
-def _reference(value: object) -> str | None:
-    if value is None:
-        return None
-    try:
-        return normalized_reference(str(value))
-    except ValueError as exc:
-        raise DataSourceRejected("credential_unavailable") from exc
