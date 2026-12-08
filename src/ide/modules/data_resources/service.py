@@ -15,6 +15,7 @@ from ide.modules.data_resources.introspection import (
     ConnectivityFailed,
     DiscoveredRelation,
     GeometryFact,
+    KeyFact,
     PostgresIntrospector,
     PrivilegeRejected,
     RelationDetail,
@@ -111,6 +112,7 @@ class RecordListing:
     limit: int
     offset: int
     total: int
+    pagination_stable: bool
 
 
 _CASTABLE = re.compile(r"^[a-z0-9_ ]+(?:\([0-9]+(?:,[0-9]+)?\))?(?:\[\])?$")
@@ -306,8 +308,6 @@ class DataResourceService:
             raise DataResourceRejected("object_not_found")
         if detail.object_type != resource.object_type:
             raise DataResourceRejected("resource_not_valid")
-        if detail.primary_key is None or not detail.primary_key.columns:
-            raise DataResourceRejected("unstable_order")
         stored = {row.column_name: row for row in self._repository.list_columns(resource.id)}
         presented = tuple(_present(detail, fact, stored.get(fact.name)) for fact in detail.columns)
         visible = tuple(
@@ -320,7 +320,8 @@ class DataResourceService:
                 ),
             )
         )
-        order = _record_order(presented, detail, sort_by, sort_order)
+        stable = _stable_columns(presented, detail)
+        order = _record_order(presented, stable, sort_by, sort_order)
         planned_filters = tuple(_record_filter(presented, item) for item in filters)
         columns = tuple(_record_column(column, resource.display_srid) for column in visible)
         query = RecordRead(
@@ -361,6 +362,7 @@ class DataResourceService:
             limit=limit,
             offset=offset,
             total=total,
+            pagination_stable=bool(stable),
         )
 
     def set_display_srid(self, resource_id: int, display_srid: int | None) -> DataResource:
@@ -547,9 +549,36 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _record_order(
+def _stable_columns(
     presented: tuple[PresentedColumn, ...],
     detail: RelationDetail,
+) -> tuple[str, ...]:
+    """Return columns that order every row. Nullable unique keys need NULLS NOT DISTINCT."""
+    keys: list[KeyFact] = []
+    if detail.primary_key is not None and detail.primary_key.columns:
+        keys.append(detail.primary_key)
+    keys.extend(key for key in detail.unique_keys if key.columns)
+    indexed = {column.fact.name: column for column in presented}
+    for key in keys:
+        primary = key is detail.primary_key
+        names: list[str] = []
+        for name in key.columns:
+            column = indexed.get(name)
+            if column is None or column.geometry is not None or not column.fact.orderable:
+                names = []
+                break
+            if column.fact.nullable and not primary and not key.nulls_not_distinct:
+                names = []
+                break
+            names.append(name)
+        if names:
+            return tuple(names)
+    return ()
+
+
+def _record_order(
+    presented: tuple[PresentedColumn, ...],
+    stable: tuple[str, ...],
     sort_by: str | None,
     sort_order: str,
 ) -> tuple[tuple[str, str], ...]:
@@ -562,9 +591,10 @@ def _record_order(
         if match.geometry is not None or not match.fact.orderable:
             raise DataResourceRejected("sort_not_allowed")
         order.append((sort_by, direction))
+    elif not stable:
+        raise DataResourceRejected("unstable_order")
     key_direction = direction if sort_by is None else "asc"
-    assert detail.primary_key is not None
-    for name in detail.primary_key.columns:
+    for name in stable:
         if all(existing != name for existing, _direction in order):
             order.append((name, key_direction))
     return tuple(order)

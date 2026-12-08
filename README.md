@@ -64,7 +64,7 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-`uv run pytest` no abre PostgreSQL, Keycloak ni una base PostGIS externa. Cubre el arranque, `/health`, OpenAPI, los errores, el catálogo, la validación de access tokens generados en la propia prueba, la administración de conexiones, el almacén local de secretos, el descubrimiento de recursos, la configuración de columnas y la consulta de registros con lectores sustituibles. La última corrida, después de la consulta de registros, fue `124 passed, 14 skipped` en 33,57 s. Quedan omitidas las catorce pruebas que usan PostgreSQL.
+`uv run pytest` no abre PostgreSQL, Keycloak ni una base PostGIS externa. Cubre el arranque, `/health`, OpenAPI, los errores, el catálogo, la validación de access tokens generados en la propia prueba, la administración de conexiones, el almacén local de secretos, el descubrimiento de recursos, la configuración de columnas y la consulta de registros con lectores sustituibles. La última corrida, después de permitir la consulta sin clave primaria, fue `125 passed, 14 skipped` en 46,86 s. Quedan omitidas las catorce pruebas que usan PostgreSQL.
 
 Para las de integridad hace falta la base interna local ya migrada a `0003_source_schemas`, llamada `ide`, con las tablas del catálogo en `ide_catalog` y sin tablas ajenas en ese esquema. Leen `IDE_DATABASE_URL` desde `.env`, revierten cada cambio y no se conectan si el destino no cumple esas condiciones. Esas pruebas tampoco abren las direcciones de la lista de destinos:
 

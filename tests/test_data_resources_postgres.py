@@ -104,13 +104,20 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
             source_id, schema_name=None, limit=50, offset=0
         )
         found = {(row.schema_name, row.object_name, row.object_type) for row in relations}
-        assert relation_total == 5
+        assert relation_total == 12
         assert found == {
             ("gis", "parcels", "TABLE"),
             ("gis", "owners", "TABLE"),
             ("gis", "parcel_names", "VIEW"),
             ("gis", "parcel_summary", "MATERIALIZED_VIEW"),
             ("gis", "notes", "TABLE"),
+            ("gis", "codes", "TABLE"),
+            ("gis", "code_pairs", "TABLE"),
+            ("gis", "optional_codes", "TABLE"),
+            ("gis", "partial_codes", "TABLE"),
+            ("gis", "folded_names", "TABLE"),
+            ("gis", "duplicate_labels", "TABLE"),
+            ("gis", "distinct_codes", "TABLE"),
         }
         detail = service.describe(source_id, "gis", "parcels")
         assert detail.primary_key is not None
@@ -236,6 +243,7 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
             filters=(),
         )
         assert page.total == 2
+        assert page.pagination_stable is True
         assert page.limit == 1
         assert page.columns[0].name == "geom"
         assert page.columns[0].is_primary_geometry is True
@@ -329,6 +337,71 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
             filters=(),
         )
         assert empty_owners.total == 0
+        assert empty_owners.pagination_stable is True
+        codes = service.describe(source_id, "gis", "codes")
+        assert codes.primary_key is None
+        assert codes.unique_keys[0].columns == ("code",)
+        pairs = service.describe(source_id, "gis", "code_pairs")
+        assert pairs.unique_keys[0].columns == ("country_code", "local_id")
+        assert service.describe(source_id, "gis", "optional_codes").unique_keys == ()
+        assert service.describe(source_id, "gis", "partial_codes").unique_keys == ()
+        assert service.describe(source_id, "gis", "folded_names").unique_keys == ()
+        assert service.describe(source_id, "gis", "duplicate_labels").unique_keys == ()
+        distinct = service.describe(source_id, "gis", "distinct_codes")
+        assert distinct.unique_keys[0].columns == ("code",)
+        assert distinct.unique_keys[0].nulls_not_distinct is True
+
+        def open_resource(name: str) -> int:
+            resource = service.register(
+                DataResourceCreate(source_id=source_id, schema_name="gis", object_name=name)
+            )
+            service.set_resource_active(resource.id, is_active=True)
+            return resource.id
+
+        def read(resource_id: int, sort_by: str | None, filters: tuple[RecordFilter, ...] = ()):
+            return service.list_records(
+                resource_id,
+                limit=20,
+                offset=0,
+                sort_by=sort_by,
+                sort_order="asc",
+                filters=filters,
+            )
+
+        codes_id = open_resource("codes")
+        coded = read(codes_id, None)
+        assert coded.pagination_stable is True
+        assert [dict(item.values)["code"] for item in coded.items] == ["A", "B"]
+        filtered_codes = read(
+            codes_id,
+            None,
+            (RecordFilter(column="label", operator="contains", value="alp"),),
+        )
+        assert filtered_codes.pagination_stable is True
+        assert filtered_codes.total == 1
+        paired = read(open_resource("code_pairs"), None)
+        assert paired.pagination_stable is True
+        assert dict(paired.items[0].values)["country_code"] == "AR"
+        optional_id = open_resource("optional_codes")
+        with pytest.raises(DataResourceRejected) as optional_order:
+            read(optional_id, None)
+        assert optional_order.value.code == "unstable_order"
+        optional = read(optional_id, "label")
+        assert optional.pagination_stable is False
+        distinct_page = read(open_resource("distinct_codes"), None)
+        assert distinct_page.pagination_stable is True
+        duplicates = read(open_resource("duplicate_labels"), "label")
+        assert duplicates.pagination_stable is False
+        assert duplicates.total == 2
+        assert {dict(item.values)["marker"] for item in duplicates.items} == {1, 2}
+        named = read(notes.id, "body")
+        assert named.pagination_stable is False
+        with pytest.raises(DataResourceRejected) as missing_column:
+            read(registered.id, "absent")
+        assert missing_column.value.code == "column_not_found"
+        with pytest.raises(DataResourceRejected) as geometry_sort:
+            read(registered.id, "geom")
+        assert geometry_sort.value.code == "sort_not_allowed"
         service.set_resource_active(registered.id, is_active=False)
         with pytest.raises(DataResourceRejected) as inactive_resource:
             service.list_records(
@@ -381,6 +454,13 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
                 ),
             )
         assert view_edit.value.code == "column_not_editable"
+        service.set_resource_active(view.id, is_active=True)
+        with pytest.raises(DataResourceRejected) as view_order:
+            read(view.id, None)
+        assert view_order.value.code == "unstable_order"
+        view_page = read(view.id, "name")
+        assert view_page.pagination_stable is False
+        assert dict(view_page.items[0].values)["name"] == "sentinel"
         with pytest.raises(DataResourceRejected) as duplicate:
             service.register(
                 DataResourceCreate(source_id=source_id, schema_name="gis", object_name="parcels")
@@ -509,6 +589,40 @@ def _prepare_geographic_database(connection: object, password: str) -> None:
         """,
         "CREATE TABLE secret.hidden (id integer PRIMARY KEY)",
         "CREATE TABLE gis.notes (body text)",
+        "CREATE TABLE gis.codes (code text NOT NULL, label text, UNIQUE (code))",
+        "INSERT INTO gis.codes (code, label) VALUES ('A', 'alpha'), ('B', 'beta')",
+        """
+        CREATE TABLE gis.code_pairs (
+            country_code text NOT NULL,
+            local_id integer NOT NULL,
+            UNIQUE (country_code, local_id)
+        )
+        """,
+        "INSERT INTO gis.code_pairs (country_code, local_id) VALUES ('AR', 1)",
+        "CREATE TABLE gis.optional_codes (code text UNIQUE, label text)",
+        "INSERT INTO gis.optional_codes (code, label) VALUES (NULL, 'one'), (NULL, 'two')",
+        "CREATE TABLE gis.partial_codes (label text, active boolean NOT NULL)",
+        """
+        CREATE UNIQUE INDEX partial_codes_active_label
+        ON gis.partial_codes (label) WHERE active
+        """,
+        """
+        INSERT INTO gis.partial_codes (label, active)
+        VALUES ('same', true), ('same', false), ('same', false)
+        """,
+        "CREATE TABLE gis.folded_names (name text NOT NULL)",
+        "CREATE UNIQUE INDEX folded_names_lower ON gis.folded_names ((lower(name)))",
+        "INSERT INTO gis.folded_names (name) VALUES ('Alpha')",
+        "CREATE TABLE gis.duplicate_labels (label text, marker integer NOT NULL)",
+        "INSERT INTO gis.duplicate_labels (label, marker) VALUES ('same', 1), ('same', 2)",
+        """
+        CREATE TABLE gis.distinct_codes (
+            code text,
+            marker integer NOT NULL,
+            UNIQUE NULLS NOT DISTINCT (code)
+        )
+        """,
+        "INSERT INTO gis.distinct_codes (code, marker) VALUES (NULL, 1)",
     )
     for statement in statements:
         connection.execute(text(statement))  # type: ignore[attr-defined]

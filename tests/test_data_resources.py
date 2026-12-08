@@ -176,6 +176,7 @@ class FakeIntrospector:
         self.kind = "TABLE"
         self.spatial_catalog = True
         self.known_srids = {4326}
+        self.extra: dict[str, RelationDetail] = {}
 
     def list_schemas(self, **kwargs: object) -> tuple[list[str], int]:
         self._touch("schemas", kwargs)
@@ -196,6 +197,8 @@ class FakeIntrospector:
         name = str(kwargs["object_name"])
         if name in self.missing:
             return None
+        if name in self.extra:
+            return self.extra[name]
         if name == "owners":
             return _owners()
         detail = _parcels()
@@ -1185,6 +1188,7 @@ def test_record_page_uses_the_key_visibility_and_display_srid(api) -> None:
     assert body["limit"] == 1
     assert body["offset"] == 0
     assert body["total"] == 1
+    assert body["pagination_stable"] is True
     names = [column["name"] for column in body["columns"]]
     assert names[0] == "local_id"
     assert "name" not in names
@@ -1269,7 +1273,13 @@ def test_record_query_rejects_unstable_sorts_filters_and_injection(api) -> None:
         headers=discover,
     )
     assert owners.status_code == 200
+    assert owners.json()["pagination_stable"] is True
+    assert "items" in owners.json() and "columns" in owners.json()
     assert introspector.records.reads[-1].order == (("owner_id", "asc"),)
+    ordered_view = test_client.get(view_records, params={"sort_by": "name"}, headers=discover)
+    assert ordered_view.status_code == 200
+    assert ordered_view.json()["pagination_stable"] is False
+    assert introspector.records.reads[-1].order == (("name", "asc"),)
     combined = (
         '[{"column":"name","operator":"contains","value":"Parque"},'
         '{"column":"code","operator":"is_null","value":false}]'
@@ -1303,6 +1313,167 @@ def test_record_query_rejects_unstable_sorts_filters_and_injection(api) -> None:
     assert failed.json()["error"]["code"] == "connectivity_failed"
     assert test_client.get(records).status_code == 401
     assert test_client.get(records, headers=headers).status_code == 403
+
+
+def test_records_without_a_primary_key_use_a_verified_unique_key(api) -> None:
+    test_client, _repository, introspector = api
+    introspector.extra["codes"] = RelationDetail(
+        schema_name="gis",
+        object_name="codes",
+        object_type="TABLE",
+        columns=(
+            ColumnFact("code", "text", False, 1),
+            ColumnFact("label", "text", True, 2),
+        ),
+        primary_key=None,
+        foreign_keys=(),
+        geometries=(),
+        unique_keys=(KeyFact("codes_code_key", ("code",)),),
+    )
+    introspector.extra["pairs"] = RelationDetail(
+        schema_name="gis",
+        object_name="pairs",
+        object_type="TABLE",
+        columns=(
+            ColumnFact("country_code", "text", False, 1),
+            ColumnFact("local_id", "integer", False, 2),
+        ),
+        primary_key=None,
+        foreign_keys=(),
+        geometries=(),
+        unique_keys=(KeyFact("pairs_key", ("country_code", "local_id")),),
+    )
+    introspector.extra["optional_codes"] = RelationDetail(
+        schema_name="gis",
+        object_name="optional_codes",
+        object_type="TABLE",
+        columns=(
+            ColumnFact("code", "text", True, 1),
+            ColumnFact("label", "text", True, 2),
+        ),
+        primary_key=None,
+        foreign_keys=(),
+        geometries=(),
+        unique_keys=(KeyFact("optional_codes_code_key", ("code",)),),
+    )
+    introspector.extra["distinct_codes"] = RelationDetail(
+        schema_name="gis",
+        object_name="distinct_codes",
+        object_type="TABLE",
+        columns=(
+            ColumnFact("code", "text", True, 1),
+            ColumnFact("marker", "integer", False, 2),
+        ),
+        primary_key=None,
+        foreign_keys=(),
+        geometries=(),
+        unique_keys=(KeyFact("distinct_codes_code_key", ("code",), True),),
+    )
+    introspector.extra["places"] = RelationDetail(
+        schema_name="gis",
+        object_name="places",
+        object_type="TABLE",
+        columns=(
+            ColumnFact("name", "text", True, 1),
+            ColumnFact("geom", "geometry", True, 2),
+        ),
+        primary_key=None,
+        foreign_keys=(),
+        geometries=(GeometryFact("geom", "geometry", None, None, None),),
+        unique_keys=(KeyFact("places_geom_key", ("geom",)),),
+    )
+    introspector.extra["labels"] = RelationDetail(
+        schema_name="gis",
+        object_name="labels",
+        object_type="TABLE",
+        columns=(
+            ColumnFact("label", "text", True, 1),
+            ColumnFact("marker", "integer", False, 2),
+        ),
+        primary_key=None,
+        foreign_keys=(),
+        geometries=(),
+    )
+    headers = _auth(MANAGE_ROLE)
+    discover = _auth(DISCOVER_ROLE)
+
+    def activate(name: str) -> str:
+        resource_id = _register(test_client, name)
+        enabled = test_client.patch(
+            f"/api/v1/data-resources/{resource_id}/status",
+            json={"is_active": True},
+            headers=headers,
+        )
+        assert enabled.status_code == 200
+        return f"/api/v1/data-resources/{resource_id}/records"
+
+    codes = activate("codes")
+    listed = test_client.get(codes, headers=discover)
+    assert listed.status_code == 200
+    assert listed.json()["pagination_stable"] is True
+    assert set(listed.json()) >= {"items", "columns", "limit", "offset", "total"}
+    assert introspector.records.reads[-1].order == (("code", "asc"),)
+    resorted = test_client.get(
+        codes,
+        params={"sort_by": "label", "sort_order": "desc"},
+        headers=discover,
+    )
+    assert resorted.json()["pagination_stable"] is True
+    assert introspector.records.reads[-1].order == (("label", "desc"), ("code", "asc"))
+    filtered = test_client.get(
+        codes,
+        params={"filters": '[{"column":"label","operator":"contains","value":"Parque"}]'},
+        headers=discover,
+    )
+    assert filtered.status_code == 200
+    assert introspector.records.reads[-1].filters[0].column == "label"
+
+    pairs = activate("pairs")
+    paired = test_client.get(pairs, headers=discover)
+    assert paired.json()["pagination_stable"] is True
+    assert introspector.records.reads[-1].order == (
+        ("country_code", "asc"),
+        ("local_id", "asc"),
+    )
+
+    optional = activate("optional_codes")
+    missing_sort = test_client.get(optional, headers=discover)
+    assert missing_sort.status_code == 422
+    assert missing_sort.json()["error"]["code"] == "unstable_order"
+    optional_page = test_client.get(optional, params={"sort_by": "label"}, headers=discover)
+    assert optional_page.status_code == 200
+    assert optional_page.json()["pagination_stable"] is False
+    assert introspector.records.reads[-1].order == (("label", "asc"),)
+
+    distinct = activate("distinct_codes")
+    distinct_page = test_client.get(distinct, headers=discover)
+    assert distinct_page.json()["pagination_stable"] is True
+    assert introspector.records.reads[-1].order == (("code", "asc"),)
+
+    places = activate("places")
+    assert test_client.get(places, headers=discover).json()["error"]["code"] == "unstable_order"
+    geometry = test_client.get(places, params={"sort_by": "geom"}, headers=discover)
+    assert geometry.json()["error"]["code"] == "sort_not_allowed"
+    placed = test_client.get(places, params={"sort_by": "name"}, headers=discover)
+    assert placed.json()["pagination_stable"] is False
+
+    labels = activate("labels")
+    assert (
+        test_client.get(labels, params={"sort_by": "absent"}, headers=discover).status_code == 404
+    )
+    introspector.records.rows = [("same", 1), ("same", 2)]
+    introspector.records.total = 2
+    duplicated = test_client.get(labels, params={"sort_by": "label"}, headers=discover)
+    body = duplicated.json()
+    assert body["pagination_stable"] is False
+    assert body["total"] == 2
+    markers = {
+        cell["value"]
+        for row in body["items"]
+        for cell in row["values"]
+        if cell["column"] == "marker"
+    }
+    assert markers == {1, 2}
 
 
 def test_compiled_record_sql_binds_filter_values() -> None:

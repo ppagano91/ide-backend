@@ -126,7 +126,7 @@ _ERRORS = {
     "unstable_order": (
         422,
         "unstable_order",
-        "The relation has no unique key for stable pagination.",
+        "Select a sort column. The relation has no unique key for stable pagination.",
     ),
     "sort_not_allowed": (422, "sort_not_allowed", "The column cannot be used for sorting."),
     "filter_not_allowed": (422, "filter_not_allowed", "The filter is not valid for this column."),
@@ -499,6 +499,7 @@ def _record_page(listing: RecordListing) -> RecordPage:
         limit=listing.limit,
         offset=listing.offset,
         total=listing.total,
+        pagination_stable=listing.pagination_stable,
     )
 
 

@@ -359,10 +359,16 @@ class RecordItem(BaseModel):
 
 
 class RecordPage(BaseModel):
-    """One page of external rows. ``total`` counts the filtered relation."""
+    """One page of external rows. ``total`` counts the filtered relation.
+
+    ``pagination_stable`` is true when a verified unique key makes the order
+    total for this request. Concurrent inserts, updates, and deletes can still
+    move rows between requests.
+    """
 
     items: list[RecordItem]
     columns: list[RecordColumnView]
     limit: int
     offset: int
     total: int
+    pagination_stable: bool

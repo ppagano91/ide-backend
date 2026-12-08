@@ -63,10 +63,15 @@ class ColumnFact:
 
 @dataclass(frozen=True, slots=True)
 class KeyFact:
-    """A primary key, including a composite key."""
+    """A primary key or a unique index that can order every row.
+
+    ``nulls_not_distinct`` is true when PostgreSQL treats nulls as equal in
+    that unique index. A nullable key is a total order only in that case.
+    """
 
     name: str
     columns: tuple[str, ...]
+    nulls_not_distinct: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +107,7 @@ class RelationDetail:
     primary_key: KeyFact | None
     foreign_keys: tuple[ForeignKeyFact, ...]
     geometries: tuple[GeometryFact, ...]
+    unique_keys: tuple[KeyFact, ...] = ()
 
 
 class PostgresIntrospector:
@@ -207,6 +213,10 @@ class PostgresIntrospector:
             geometries = tuple(
                 _geometry(row) for row in connection.execute(geometry_sql, (relation_id,))
             )
+            unique_keys = tuple(
+                KeyFact(str(row[0]), tuple(row[1]), bool(row[2]))
+                for row in connection.execute(_UNIQUE_KEYS, (relation_id,))
+            )
         return RelationDetail(
             schema_name=schema_name,
             object_name=object_name,
@@ -215,6 +225,7 @@ class PostgresIntrospector:
             primary_key=None if primary is None else KeyFact(str(primary[0]), tuple(primary[1])),
             foreign_keys=foreign_keys,
             geometries=geometries,
+            unique_keys=unique_keys,
         )
 
     def spatial_reference_exists(
@@ -439,6 +450,36 @@ _PRIMARY_KEY = """
     WHERE con.contype = 'p'
       AND con.conrelid = %s
     GROUP BY con.conname
+"""
+
+_UNIQUE_KEYS = """
+    SELECT c.relname, array_agg(a.attname ORDER BY k.ord), i.indnullsnotdistinct
+    FROM pg_catalog.pg_index AS i
+    JOIN pg_catalog.pg_class AS c ON c.oid = i.indexrelid
+    JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON k.attnum > 0
+    JOIN pg_catalog.pg_attribute AS a
+      ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+    WHERE i.indrelid = %s
+      AND i.indisunique
+      AND i.indisvalid
+      AND i.indisready
+      AND i.indislive
+      AND NOT i.indisprimary
+      AND i.indpred IS NULL
+      AND i.indexprs IS NULL
+      AND (
+          i.indnullsnotdistinct
+          OR NOT EXISTS (
+              SELECT 1
+              FROM unnest(i.indkey) AS missing(attnum)
+              JOIN pg_catalog.pg_attribute AS col
+                ON col.attrelid = i.indrelid AND col.attnum = missing.attnum
+              WHERE missing.attnum > 0
+                AND NOT col.attnotnull
+          )
+      )
+    GROUP BY c.relname, i.indnullsnotdistinct
+    ORDER BY count(*), c.relname
 """
 
 _FOREIGN_KEYS = """
