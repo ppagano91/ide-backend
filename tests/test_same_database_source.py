@@ -19,6 +19,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from ide.modules.data_resources.introspection import PostgresIntrospector
+from ide.modules.data_resources.records import PostgresRecordReader
 from ide.modules.data_resources.repository import DataResourceRepository
 from ide.modules.data_resources.schemas import DataResourceCreate
 from ide.modules.data_resources.service import DataResourceRejected, DataResourceService
@@ -227,6 +228,7 @@ def _services(engine: object, secret_store: LocalEncryptedStore) -> _Catalog:
         secrets,
         PostgresIntrospector(timeout_seconds=5, sslmode="disable"),
         catalog,
+        PostgresRecordReader(timeout_seconds=5, sslmode="disable"),
     )
     return _Catalog(session, sources, resources)
 

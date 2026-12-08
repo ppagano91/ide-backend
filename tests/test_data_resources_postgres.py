@@ -18,8 +18,9 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from ide.modules.data_resources.introspection import PostgresIntrospector, PrivilegeRejected
+from ide.modules.data_resources.records import PostgresRecordReader
 from ide.modules.data_resources.repository import DataResourceRepository
-from ide.modules.data_resources.schemas import ColumnConfigUpdate, DataResourceCreate
+from ide.modules.data_resources.schemas import ColumnConfigUpdate, DataResourceCreate, RecordFilter
 from ide.modules.data_resources.service import DataResourceRejected, DataResourceService
 from ide.modules.data_sources.destinations import DestinationPolicy
 from ide.modules.data_sources.secrets import LocalEncryptedStore
@@ -103,12 +104,13 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
             source_id, schema_name=None, limit=50, offset=0
         )
         found = {(row.schema_name, row.object_name, row.object_type) for row in relations}
-        assert relation_total == 4
+        assert relation_total == 5
         assert found == {
             ("gis", "parcels", "TABLE"),
             ("gis", "owners", "TABLE"),
             ("gis", "parcel_names", "VIEW"),
             ("gis", "parcel_summary", "MATERIALIZED_VIEW"),
+            ("gis", "notes", "TABLE"),
         }
         detail = service.describe(source_id, "gis", "parcels")
         assert detail.primary_key is not None
@@ -206,6 +208,139 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
                 ),
             )
         assert not_spatial.value.code == "geometry_not_spatial"
+        with target_engine.begin() as connection:
+            connection.execute(
+                text(
+                    """
+                    UPDATE gis.parcels
+                    SET proj = ST_Transform(ST_SetSRID(ST_MakePoint(1, 2), 4326), 3857),
+                        loose = ST_GeomFromText('POINT(9 9)')
+                    """
+                )
+            )
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO gis.parcels (country_code, local_id, name)
+                    VALUES ('AR', 2, 'beta')
+                    """
+                )
+            )
+        service.set_resource_active(registered.id, is_active=True)
+        page = service.list_records(
+            registered.id,
+            limit=1,
+            offset=0,
+            sort_by="name",
+            sort_order="asc",
+            filters=(),
+        )
+        assert page.total == 2
+        assert page.limit == 1
+        assert page.columns[0].name == "geom"
+        assert page.columns[0].is_primary_geometry is True
+        first = dict(page.items[0].values)
+        assert first["name"] == "beta"
+        assert first["geom"] is None
+        second = service.list_records(
+            registered.id,
+            limit=1,
+            offset=1,
+            sort_by="name",
+            sort_order="asc",
+            filters=(),
+        )
+        sentinel = dict(second.items[0].values)
+        assert sentinel["name"] == "sentinel"
+        assert sentinel["geom"]["srid"] == 4326
+        assert sentinel["geom"]["geojson"]["type"] == "Point"
+        assert sentinel["proj"]["srid"] == 3857
+        assert sentinel["proj"]["geojson"]["coordinates"][0] != 1
+        assert sentinel["loose"]["srid"] is None
+        descending = service.list_records(
+            registered.id,
+            limit=1,
+            offset=0,
+            sort_by="name",
+            sort_order="desc",
+            filters=(),
+        )
+        assert dict(descending.items[0].values)["name"] == "sentinel"
+        matched = service.list_records(
+            registered.id,
+            limit=20,
+            offset=0,
+            sort_by=None,
+            sort_order="asc",
+            filters=(RecordFilter(column="name", operator="contains", value="sent"),),
+        )
+        assert matched.total == 1
+        injected = service.list_records(
+            registered.id,
+            limit=20,
+            offset=0,
+            sort_by=None,
+            sort_order="asc",
+            filters=(
+                RecordFilter(
+                    column="name",
+                    operator="eq",
+                    value="'; DROP TABLE gis.parcels; --",
+                ),
+            ),
+        )
+        assert injected.total == 0
+        with pytest.raises(DataResourceRejected) as bad_filter:
+            service.list_records(
+                registered.id,
+                limit=20,
+                offset=0,
+                sort_by=None,
+                sort_order="asc",
+                filters=(RecordFilter(column="local_id", operator="contains", value="1"),),
+            )
+        assert bad_filter.value.code == "filter_not_allowed"
+        with target_engine.begin() as connection:
+            connection.execute(text("DELETE FROM gis.parcels WHERE local_id = 2"))
+        notes = service.register(
+            DataResourceCreate(source_id=source_id, schema_name="gis", object_name="notes")
+        )
+        service.set_resource_active(notes.id, is_active=True)
+        with pytest.raises(DataResourceRejected) as unstable:
+            service.list_records(
+                notes.id,
+                limit=20,
+                offset=0,
+                sort_by=None,
+                sort_order="asc",
+                filters=(),
+            )
+        assert unstable.value.code == "unstable_order"
+        owners = service.register(
+            DataResourceCreate(source_id=source_id, schema_name="gis", object_name="owners")
+        )
+        service.set_resource_active(owners.id, is_active=True)
+        empty_owners = service.list_records(
+            owners.id,
+            limit=20,
+            offset=0,
+            sort_by=None,
+            sort_order="asc",
+            filters=(),
+        )
+        assert empty_owners.total == 0
+        service.set_resource_active(registered.id, is_active=False)
+        with pytest.raises(DataResourceRejected) as inactive_resource:
+            service.list_records(
+                registered.id,
+                limit=20,
+                offset=0,
+                sort_by=None,
+                sort_order="asc",
+                filters=(),
+            )
+        assert inactive_resource.value.code == "resource_inactive"
+        service.set_resource_active(registered.id, is_active=True)
         displayed = service.set_display_srid(registered.id, 4326)
         assert displayed.display_srid == 4326
         with pytest.raises(DataResourceRejected) as unknown_srid:
@@ -214,6 +349,17 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
         stored_resource = repository.get(registered.id)
         assert stored_resource is not None
         assert stored_resource.display_srid == 4326
+        transformed = service.list_records(
+            registered.id,
+            limit=20,
+            offset=0,
+            sort_by=None,
+            sort_order="asc",
+            filters=(),
+        )
+        projected = dict(transformed.items[0].values)["proj"]
+        assert projected["srid"] == 4326
+        assert projected["geojson"]["type"] == "Point"
         view = service.register(
             DataResourceCreate(
                 source_id=source_id,
@@ -306,6 +452,7 @@ def _service(
         secret_store,
         PostgresIntrospector(timeout_seconds=5, sslmode="disable"),
         InternalCatalog.from_url(rendered),
+        PostgresRecordReader(timeout_seconds=5, sslmode="disable"),
     )
     return service, repository
 
@@ -323,6 +470,7 @@ def _prepare_geographic_database(connection: object, password: str) -> None:
             geom geometry(Point, 4326),
             area geography(Polygon, 4326),
             loose geometry,
+            proj geometry(Point, 3857),
             label text DEFAULT 'parcel',
             code integer GENERATED ALWAYS AS IDENTITY,
             title text GENERATED ALWAYS AS (country_code || local_id::text) STORED,
@@ -360,6 +508,7 @@ def _prepare_geographic_database(connection: object, password: str) -> None:
         WITH DATA
         """,
         "CREATE TABLE secret.hidden (id integer PRIMARY KEY)",
+        "CREATE TABLE gis.notes (body text)",
     )
     for statement in statements:
         connection.execute(text(statement))  # type: ignore[attr-defined]

@@ -1,8 +1,12 @@
 """Use cases for discovering and registering external relations."""
 
+import re
+from base64 import b64encode
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from json import JSONDecodeError, loads
 
 from sqlalchemy.exc import IntegrityError
 
@@ -18,11 +22,19 @@ from ide.modules.data_resources.introspection import (
 )
 from ide.modules.data_resources.models import DataResource, DataResourceColumn
 from ide.modules.data_resources.policy import IDENTIFIER, schema_is_reserved
+from ide.modules.data_resources.records import (
+    GeometryReadFailed,
+    RecordColumnPlan,
+    RecordFilterPlan,
+    RecordRead,
+    RecordReader,
+)
 from ide.modules.data_resources.repository import DataResourceRepository
 from ide.modules.data_resources.schemas import (
     ColumnConfigPatch,
     ColumnConfigUpdate,
     DataResourceCreate,
+    RecordFilter,
 )
 from ide.modules.data_sources.destinations import DestinationNotAllowed, DestinationPolicy
 from ide.modules.data_sources.models import DataSource
@@ -71,6 +83,41 @@ class DataResourceRejected(Exception):
         self.code = code
 
 
+@dataclass(frozen=True, slots=True)
+class ListedColumn:
+    """One visible column in presentation order."""
+
+    name: str
+    ordinal: int
+    display_order: int | None
+    display_names: dict[str, str] | None
+    is_primary_geometry: bool
+    geometry_srid: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ListedRecord:
+    """One external row. Values follow the column list."""
+
+    values: tuple[tuple[str, object], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RecordListing:
+    """A page read from the external relation."""
+
+    columns: tuple[ListedColumn, ...]
+    items: tuple[ListedRecord, ...]
+    limit: int
+    offset: int
+    total: int
+
+
+_CASTABLE = re.compile(r"^[a-z0-9_ ]+(?:\([0-9]+(?:,[0-9]+)?\))?(?:\[\])?$")
+_MAX_FILTERS = 20
+_MAX_GEOJSON_CHARS = 1_000_000
+
+
 class DataResourceService:
     """Discover external relations and register them without changing them."""
 
@@ -81,12 +128,14 @@ class DataResourceService:
         secrets: SecretStore,
         introspector: PostgresIntrospector,
         catalog: InternalCatalog,
+        records: RecordReader,
     ) -> None:
         self._repository = repository
         self._policy = policy
         self._secrets = secrets
         self._introspector = introspector
         self._catalog = catalog
+        self._records = records
 
     def list_registered(
         self,
@@ -217,6 +266,103 @@ class DataResourceService:
             raise DataResourceRejected("display_names_invalid") from exc
         return self._save_column(resource, detail, column_name, replacement)
 
+    def set_resource_active(self, resource_id: int, *, is_active: bool) -> DataResource:
+        resource = self._require_resource(resource_id)
+        if not is_active:
+            resource.is_active = False
+            return self._repository.save(resource)
+        resource, outcome = self.verify(resource_id)
+        if outcome != "valid":
+            if outcome in {"not_found", "incompatible"} and resource.is_active:
+                resource.is_active = False
+                self._repository.save(resource)
+            if outcome == "unavailable":
+                raise DataResourceRejected("connectivity_failed")
+            if outcome == "not_found":
+                raise DataResourceRejected("object_not_found")
+            raise DataResourceRejected("resource_not_valid")
+        resource.is_active = True
+        return self._repository.save(resource)
+
+    def list_records(
+        self,
+        resource_id: int,
+        *,
+        limit: int,
+        offset: int,
+        sort_by: str | None,
+        sort_order: str,
+        filters: tuple[RecordFilter, ...],
+    ) -> RecordListing:
+        if len(filters) > _MAX_FILTERS:
+            raise DataResourceRejected("filter_not_allowed")
+        resource = self._require_resource(resource_id)
+        if not resource.is_active:
+            raise DataResourceRejected("resource_inactive")
+        source = self._active_source(resource.source_id)
+        self._schema(source.id, resource.schema_name, self._enabled(source.id))
+        detail = self._lookup(source, resource.schema_name, resource.object_name)
+        if detail is None:
+            raise DataResourceRejected("object_not_found")
+        if detail.object_type != resource.object_type:
+            raise DataResourceRejected("resource_not_valid")
+        if detail.primary_key is None or not detail.primary_key.columns:
+            raise DataResourceRejected("unstable_order")
+        stored = {row.column_name: row for row in self._repository.list_columns(resource.id)}
+        presented = tuple(_present(detail, fact, stored.get(fact.name)) for fact in detail.columns)
+        visible = tuple(
+            sorted(
+                (column for column in presented if column.is_visible),
+                key=lambda column: (
+                    column.display_order is None,
+                    column.display_order or 0,
+                    column.fact.ordinal,
+                ),
+            )
+        )
+        order = _record_order(presented, detail, sort_by, sort_order)
+        planned_filters = tuple(_record_filter(presented, item) for item in filters)
+        columns = tuple(_record_column(column, resource.display_srid) for column in visible)
+        query = RecordRead(
+            schema_name=resource.schema_name,
+            object_name=resource.object_name,
+            columns=columns,
+            filters=planned_filters,
+            order=order,
+            limit=limit,
+            offset=offset,
+        )
+        try:
+            fetched, total = self._read_page(source, query)
+        except GeometryReadFailed as exc:
+            raise DataResourceRejected("geometry_unavailable") from exc
+        items = tuple(
+            ListedRecord(
+                values=tuple(
+                    (column.name, _cell(column, row[index] if index < len(row) else None))
+                    for index, column in enumerate(columns)
+                )
+            )
+            for row in fetched
+        )
+        return RecordListing(
+            columns=tuple(
+                ListedColumn(
+                    name=column.fact.name,
+                    ordinal=column.fact.ordinal,
+                    display_order=column.display_order,
+                    display_names=column.display_names,
+                    is_primary_geometry=column.is_primary_geometry,
+                    geometry_srid=None if column.geometry is None else column.geometry.srid,
+                )
+                for column in visible
+            ),
+            items=items,
+            limit=limit,
+            offset=offset,
+            total=total,
+        )
+
     def set_display_srid(self, resource_id: int, display_srid: int | None) -> DataResource:
         resource = self._require_resource(resource_id)
         source = self._active_source(resource.source_id)
@@ -307,6 +453,17 @@ class DataResourceService:
             "catalog_role": self._catalog.role_name,
         }
 
+    def _read_page(
+        self,
+        source: DataSource,
+        query: RecordRead,
+    ) -> tuple[list[tuple[object, ...]], int]:
+        password = self._password(source)
+        return self._discover(
+            source,
+            lambda: self._records.read(**self._target(source, password), query=query),
+        )
+
     def _discover[T](self, source: DataSource, action: Callable[[], T]) -> T:
         try:
             return action()
@@ -388,6 +545,82 @@ class DataResourceService:
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _record_order(
+    presented: tuple[PresentedColumn, ...],
+    detail: RelationDetail,
+    sort_by: str | None,
+    sort_order: str,
+) -> tuple[tuple[str, str], ...]:
+    direction = "desc" if sort_order == "desc" else "asc"
+    order: list[tuple[str, str]] = []
+    if sort_by is not None:
+        match = next((column for column in presented if column.fact.name == sort_by), None)
+        if match is None:
+            raise DataResourceRejected("column_not_found")
+        if match.geometry is not None or not match.fact.orderable:
+            raise DataResourceRejected("sort_not_allowed")
+        order.append((sort_by, direction))
+    key_direction = direction if sort_by is None else "asc"
+    assert detail.primary_key is not None
+    for name in detail.primary_key.columns:
+        if all(existing != name for existing, _direction in order):
+            order.append((name, key_direction))
+    return tuple(order)
+
+
+def _record_filter(presented: tuple[PresentedColumn, ...], item: RecordFilter) -> RecordFilterPlan:
+    match = next((column for column in presented if column.fact.name == item.column), None)
+    if match is None:
+        raise DataResourceRejected("column_not_found")
+    if match.geometry is not None:
+        raise DataResourceRejected("filter_not_allowed")
+    if item.operator == "is_null":
+        return RecordFilterPlan(item.column, item.operator, item.value, None)
+    if item.operator == "contains":
+        if not _textual(match.fact.data_type):
+            raise DataResourceRejected("filter_not_allowed")
+        return RecordFilterPlan(item.column, item.operator, item.value, None)
+    if not match.fact.orderable or _CASTABLE.fullmatch(match.fact.data_type) is None:
+        raise DataResourceRejected("filter_not_allowed")
+    return RecordFilterPlan(item.column, item.operator, item.value, match.fact.data_type)
+
+
+def _record_column(column: PresentedColumn, display_srid: int | None) -> RecordColumnPlan:
+    if column.geometry is None:
+        return RecordColumnPlan(column.fact.name, "value", None, None, False)
+    source_srid = column.geometry.srid
+    if source_srid is None or display_srid is None or display_srid == source_srid:
+        return RecordColumnPlan(column.fact.name, "geojson", source_srid, source_srid, False)
+    return RecordColumnPlan(column.fact.name, "geojson", source_srid, display_srid, True)
+
+
+def _textual(data_type: str) -> bool:
+    return data_type in {"text", "name", "citext"} or data_type.startswith("character")
+
+
+def _cell(column: RecordColumnPlan, raw: object) -> object:
+    if column.kind == "value" or raw is None:
+        return _json_value(raw)
+    text = raw if isinstance(raw, str) else str(raw)
+    if len(text) > _MAX_GEOJSON_CHARS:
+        return {"srid": column.output_srid, "geojson": None, "omitted": "too_large"}
+    try:
+        geojson = loads(text)
+    except JSONDecodeError as exc:
+        raise DataResourceRejected("geometry_unavailable") from exc
+    return {"srid": column.output_srid, "geojson": geojson}
+
+
+def _json_value(raw: object) -> object:
+    if isinstance(raw, datetime | date):
+        return raw.isoformat()
+    if isinstance(raw, Decimal):
+        return str(raw)
+    if isinstance(raw, bytes):
+        return b64encode(raw).decode("ascii")
+    return raw
 
 
 def _column_fact(detail: RelationDetail, column_name: str) -> ColumnFact | None:

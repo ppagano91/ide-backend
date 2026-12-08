@@ -1,9 +1,11 @@
 """HTTP discovery and registration of external PostgreSQL relations."""
 
 from collections.abc import Callable
+from json import JSONDecodeError, loads
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query, Request
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from ide.core.database import get_db
@@ -11,6 +13,7 @@ from ide.core.exceptions import IdeError
 from ide.modules.auth.dependencies import require_permission
 from ide.modules.auth.identity import AuthenticatedUser, Permission
 from ide.modules.data_resources.introspection import PostgresIntrospector
+from ide.modules.data_resources.records import PostgresRecordReader
 from ide.modules.data_resources.repository import DataResourceRepository
 from ide.modules.data_resources.schemas import (
     ColumnConfigPatch,
@@ -27,14 +30,21 @@ from ide.modules.data_resources.schemas import (
     ForeignKeyResponse,
     GeometryResponse,
     KeyResponse,
+    RecordCell,
+    RecordColumnView,
+    RecordFilter,
+    RecordItem,
+    RecordPage,
     ResourceColumnPage,
     ResourceColumnResponse,
+    ResourceStatusUpdate,
     SchemaPage,
 )
 from ide.modules.data_resources.service import (
     DataResourceRejected,
     DataResourceService,
     PresentedColumn,
+    RecordListing,
 )
 from ide.modules.data_sources.destinations import DestinationPolicy
 from ide.modules.data_sources.secrets import build_secret_store
@@ -111,6 +121,20 @@ _ERRORS = {
         "srid_unavailable",
         "PostGIS spatial references are not available.",
     ),
+    "resource_inactive": (409, "resource_inactive", "The data resource is not active."),
+    "resource_not_valid": (409, "resource_not_valid", "The data resource failed validation."),
+    "unstable_order": (
+        422,
+        "unstable_order",
+        "The relation has no unique key for stable pagination.",
+    ),
+    "sort_not_allowed": (422, "sort_not_allowed", "The column cannot be used for sorting."),
+    "filter_not_allowed": (422, "filter_not_allowed", "The filter is not valid for this column."),
+    "geometry_unavailable": (
+        422,
+        "geometry_unavailable",
+        "Geometry cannot be read as GeoJSON.",
+    ),
 }
 
 
@@ -134,6 +158,10 @@ def get_data_resource_service(
             sslmode=settings.data_source_sslmode,
         ),
         catalog=InternalCatalog.from_url(settings.database_url.get_secret_value()),
+        records=PostgresRecordReader(
+            timeout_seconds=settings.data_source_connect_timeout_seconds,
+            sslmode=settings.data_source_sslmode,
+        ),
     )
 
 
@@ -348,6 +376,63 @@ def update_display_srid(
     return DataResourceResponse.model_validate(resource)
 
 
+@router.patch(
+    "/{resource_id}/status",
+    response_model=DataResourceResponse,
+    summary="Activar o desactivar recurso",
+)
+def update_resource_status(
+    resource_id: Annotated[int, Path(ge=1)],
+    payload: ResourceStatusUpdate,
+    _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
+    service: Annotated[DataResourceService, Depends(get_data_resource_service)],
+) -> DataResourceResponse:
+    """Enable only after verification. Disabling keeps the stored configuration."""
+    resource = _call(lambda: service.set_resource_active(resource_id, is_active=payload.is_active))
+    return DataResourceResponse.model_validate(resource)
+
+
+@router.get(
+    "/{resource_id}/records",
+    response_model=RecordPage,
+    summary="Consultar registros",
+)
+def list_resource_records(
+    resource_id: Annotated[int, Path(ge=1)],
+    _: Annotated[AuthenticatedUser, Depends(_DISCOVER)],
+    service: Annotated[DataResourceService, Depends(get_data_resource_service)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    sort_by: Annotated[
+        str | None,
+        Query(pattern=_NAME, description="Visible or hidden column used as the first sort key."),
+    ] = None,
+    sort_order: Annotated[str, Query(pattern="^(?:asc|desc)$")] = "asc",
+    filters: Annotated[
+        str | None,
+        Query(
+            description=(
+                "JSON array combined with AND. Each item has column, operator and value. "
+                "Operators: eq, ne, gt, gte, lt, lte, is_null, contains."
+            ),
+            examples=['[{"column":"name","operator":"contains","value":"Parque"}]'],
+        ),
+    ] = None,
+) -> RecordPage:
+    """Read one page. The client cannot choose the schema or the table."""
+    listing = _call(
+        lambda: service.list_records(
+            resource_id,
+            limit=limit,
+            offset=offset,
+            sort_by=sort_by,
+            sort_order=sort_order,
+            filters=_filters(filters),
+        )
+    )
+    return _record_page(listing)
+
+
 @router.post(
     "/{resource_id}/verify",
     response_model=DataResourceVerification,
@@ -362,6 +447,59 @@ def verify_data_resource(
     resource, outcome = _call(lambda: service.verify(resource_id))
     body = DataResourceResponse.model_validate(resource).model_dump()
     return DataResourceVerification(outcome=outcome, **body)
+
+
+def _filters(raw: str | None) -> tuple[RecordFilter, ...]:
+    if raw is None or raw == "":
+        return ()
+    try:
+        payload = loads(raw)
+    except JSONDecodeError as exc:
+        raise IdeError(
+            "The filters parameter is not valid JSON.",
+            code="validation_error",
+            status_code=422,
+        ) from exc
+    if not isinstance(payload, list):
+        raise IdeError(
+            "Filters must be a JSON array.",
+            code="validation_error",
+            status_code=422,
+        )
+    parsed: list[RecordFilter] = []
+    for item in payload:
+        try:
+            parsed.append(RecordFilter.model_validate(item))
+        except ValidationError as exc:
+            raise IdeError(
+                "The filter is not valid.",
+                code="validation_error",
+                status_code=422,
+            ) from exc
+    return tuple(parsed)
+
+
+def _record_page(listing: RecordListing) -> RecordPage:
+    return RecordPage(
+        items=[
+            RecordItem(values=[RecordCell(column=name, value=value) for name, value in row.values])
+            for row in listing.items
+        ],
+        columns=[
+            RecordColumnView(
+                name=column.name,
+                ordinal=column.ordinal,
+                display_order=column.display_order,
+                display_names=column.display_names,
+                is_primary_geometry=column.is_primary_geometry,
+                geometry_srid=column.geometry_srid,
+            )
+            for column in listing.columns
+        ],
+        limit=listing.limit,
+        offset=listing.offset,
+        total=listing.total,
+    )
 
 
 def _column_response(column: PresentedColumn) -> ResourceColumnResponse:

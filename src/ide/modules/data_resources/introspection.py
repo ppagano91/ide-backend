@@ -58,6 +58,7 @@ class ColumnFact:
     default_value: str | None = None
     generated: bool = False
     identity: Literal["always", "by_default"] | None = None
+    orderable: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,6 +308,7 @@ def _column(row: tuple[object, ...]) -> ColumnFact:
         default_value,
         generated,
         identity,
+        bool(row[7]),
     )
 
 
@@ -400,7 +402,14 @@ _COLUMNS = """
             WHEN 'a' THEN 'always'
             WHEN 'd' THEN 'by_default'
             ELSE NULL
-        END
+        END,
+        EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_opclass AS opc
+            JOIN pg_catalog.pg_am AS am ON am.oid = opc.opcmethod
+            WHERE am.amname = 'btree'
+              AND opc.opcintype = a.atttypid
+        )
     FROM pg_catalog.pg_attribute AS a
     LEFT JOIN pg_catalog.pg_attrdef AS d
       ON d.adrelid = a.attrelid AND d.adnum = a.attnum

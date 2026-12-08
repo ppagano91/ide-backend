@@ -54,6 +54,8 @@ El descubrimiento usa una fuente activa: `GET /api/v1/data-sources/{id}/schemas`
 
 `GET /api/v1/data-resources/{id}/columns` exige `data_resources:discover` y combina la estructura vigente de PostgreSQL con las preferencias de `data_resource_column`. `PUT .../columns/{column}/config` reemplaza la preferencia completa. `PATCH` en la misma ruta cambia solo las propiedades enviadas. `PATCH .../display-srid` guarda el SRID de visualización. Las tres exigen `data_resources:manage` y no alteran la tabla externa. El detalle está en el informe de la Fase 2.4.
 
+`PATCH /api/v1/data-resources/{id}/status` exige `data_resources:manage` y activa el recurso solo después de la verificación existente. `GET /api/v1/data-resources/{id}/records` exige `data_resources:discover` y lee una página del objeto ya registrado. El cliente no elige esquema ni tabla. El detalle está en el informe de la Fase 2.5.
+
 ## Pruebas y lint
 
 ```powershell
@@ -62,7 +64,7 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-`uv run pytest` no abre PostgreSQL, Keycloak ni una base PostGIS externa. Cubre el arranque, `/health`, OpenAPI, los errores, el catálogo, la validación de access tokens generados en la propia prueba, la administración de conexiones, el almacén local de secretos, el descubrimiento de recursos y la configuración de columnas con un introspector sustituible. La última corrida, después del `PATCH` parcial de columnas, fue `120 passed, 14 skipped` en 44,34 s. Quedan omitidas las catorce pruebas que usan PostgreSQL.
+`uv run pytest` no abre PostgreSQL, Keycloak ni una base PostGIS externa. Cubre el arranque, `/health`, OpenAPI, los errores, el catálogo, la validación de access tokens generados en la propia prueba, la administración de conexiones, el almacén local de secretos, el descubrimiento de recursos, la configuración de columnas y la consulta de registros con lectores sustituibles. La última corrida, después de la consulta de registros, fue `124 passed, 14 skipped` en 33,57 s. Quedan omitidas las catorce pruebas que usan PostgreSQL.
 
 Para las de integridad hace falta la base interna local ya migrada a `0003_source_schemas`, llamada `ide`, con las tablas del catálogo en `ide_catalog` y sin tablas ajenas en ese esquema. Leen `IDE_DATABASE_URL` desde `.env`, revierten cada cambio y no se conectan si el destino no cumple esas condiciones. Esas pruebas tampoco abren las direcciones de la lista de destinos:
 
@@ -72,7 +74,7 @@ uv run pytest tests/test_catalog_postgres.py tests/test_data_sources_postgres.py
 Remove-Item Env:IDE_CATALOG_TEST_USE_APP_DATABASE
 ```
 
-La prueba de descubrimiento crea y elimina la base desechable `ide_discovery_test` y el rol `ide_geo_reader`. Necesita PostGIS disponible en el servidor local. No toca la base `ide`:
+La prueba de descubrimiento crea y elimina la base desechable `ide_discovery_test` y el rol `ide_geo_reader`. También activa el recurso de prueba y lee una página con filtros y geometrías. Necesita PostGIS disponible en el servidor local. No toca la base `ide`:
 
 ```powershell
 $env:IDE_RESOURCE_DISCOVERY_TEST = "1"

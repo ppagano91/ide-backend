@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -293,3 +293,76 @@ class ResourceColumnPage(BaseModel):
     object_type: str
     display_srid: int | None
     columns: list[ResourceColumnResponse]
+
+
+class ResourceStatusUpdate(BaseModel):
+    """Administrative activation. Enabling repeats the existing verification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    is_active: bool
+
+
+class RecordFilter(BaseModel):
+    """One comparison against a real column. Values are not SQL text."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    column: str
+    operator: Literal["eq", "ne", "gt", "gte", "lt", "lte", "is_null", "contains"]
+    value: Any = None
+
+    @field_validator("column")
+    @classmethod
+    def stored_column(cls, value: str) -> str:
+        if IDENTIFIER.fullmatch(value) is None:
+            raise ValueError("The name must be a stored PostgreSQL identifier.")
+        return value
+
+    @model_validator(mode="after")
+    def value_matches_operator(self) -> RecordFilter:
+        if self.operator == "is_null":
+            if not isinstance(self.value, bool):
+                raise ValueError("is_null requires a boolean value.")
+            return self
+        if self.value is None or isinstance(self.value, list | dict):
+            raise ValueError("The filter requires a scalar value. Use is_null to test NULL.")
+        if self.operator == "contains" and not isinstance(self.value, str):
+            raise ValueError("contains requires text.")
+        if self.operator not in {"eq", "ne"} and isinstance(self.value, bool):
+            raise ValueError("A boolean value is only valid for eq, ne, and is_null.")
+        return self
+
+
+class RecordColumnView(BaseModel):
+    """Presentation order of one visible column. Hidden columns are omitted."""
+
+    name: str
+    ordinal: int
+    display_order: int | None
+    display_names: dict[str, str] | None
+    is_primary_geometry: bool
+    geometry_srid: int | None
+
+
+class RecordCell(BaseModel):
+    """One cell. ``column`` is the PostgreSQL name, not a display label."""
+
+    column: str
+    value: Any = None
+
+
+class RecordItem(BaseModel):
+    """One row. ``values`` follows ``columns``, not JSON object order."""
+
+    values: list[RecordCell]
+
+
+class RecordPage(BaseModel):
+    """One page of external rows. ``total`` counts the filtered relation."""
+
+    items: list[RecordItem]
+    columns: list[RecordColumnView]
+    limit: int
+    offset: int
+    total: int

@@ -146,6 +146,20 @@ class MemoryRepository:
         return sorted(self.enabled.get(source_id, set()))
 
 
+class FakeRecords:
+    def __init__(self) -> None:
+        self.reads: list[object] = []
+        self.rows: list[tuple[object, ...]] = []
+        self.total = 0
+        self.error: Exception | None = None
+
+    def read(self, **kwargs: object) -> tuple[list[tuple[object, ...]], int]:
+        self.reads.append(kwargs["query"])
+        if self.error is not None:
+            raise self.error
+        return self.rows, self.total
+
+
 class FakeSecrets:
     def resolve(self, reference: str | None) -> str:
         if reference == "local:" + "ab" * 16:
@@ -249,7 +263,7 @@ def _parcels() -> RelationDetail:
             ColumnFact("geom", "geometry(Point,4326)", False, 4),
             ColumnFact("loose", "geometry", True, 5),
             ColumnFact("code", "integer", False, 6, None, False, "always"),
-            ColumnFact("title", "text", True, 7, None, True, None),
+            ColumnFact("title", "text", True, 7, None, True, None, False),
         ),
         primary_key=KeyFact("parcels_pkey", ("country_code", "local_id")),
         foreign_keys=(),
@@ -318,6 +332,8 @@ def api() -> Iterator[tuple[TestClient, MemoryRepository, FakeIntrospector]]:
     repository.sources[1] = _source()
     repository.enabled[1] = {"gis"}
     introspector = FakeIntrospector()
+    records = FakeRecords()
+    introspector.records = records  # type: ignore[attr-defined]
     application.state.jwks_client = JwksClient(
         "https://idp.example/realms/ide/protocol/openid-connect/certs",
         timeout_seconds=1,
@@ -330,6 +346,7 @@ def api() -> Iterator[tuple[TestClient, MemoryRepository, FakeIntrospector]]:
         FakeSecrets(),  # type: ignore[arg-type]
         introspector,  # type: ignore[arg-type]
         InternalCatalog.from_url(settings.database_url.get_secret_value()),
+        records,
     )
     application.dependency_overrides[get_data_resource_service] = lambda: service
     with TestClient(application) as test_client:
@@ -345,12 +362,17 @@ def test_discovery_queries_do_not_write() -> None:
     source = (ROOT / "src" / "ide" / "modules" / "data_resources" / "introspection.py").read_text(
         encoding="utf-8"
     )
+    records = (ROOT / "src" / "ide" / "modules" / "data_resources" / "records.py").read_text(
+        encoding="utf-8"
+    )
     privileges = (ROOT / "src" / "ide" / "modules" / "data_sources" / "privileges.py").read_text(
         encoding="utf-8"
     )
     assert _WRITE_SQL.search(source) is None
+    assert _WRITE_SQL.search(records) is None
     assert _WRITE_SQL.search(privileges) is None
     assert "default_transaction_read_only=on" in source
+    assert "default_transaction_read_only=on" in records
     assert "ide_catalog" in source
     assert "pg_read_all_data" in privileges
 
@@ -425,6 +447,7 @@ def test_empty_allow_list_returns_no_schemas_without_connecting() -> None:
         FakeSecrets(),  # type: ignore[arg-type]
         introspector,  # type: ignore[arg-type]
         InternalCatalog.from_url(settings.database_url.get_secret_value()),
+        FakeRecords(),
     )
     application.dependency_overrides[get_data_resource_service] = lambda: service
     with TestClient(application) as test_client:
@@ -1056,3 +1079,268 @@ def test_patch_rejects_empty_unknown_and_unsafe_changes(api) -> None:
     forbidden = test_client.patch(path, json={"is_visible": False}, headers=_auth(DISCOVER_ROLE))
     assert anonymous.status_code == 401
     assert forbidden.status_code == 403
+
+
+def test_activation_requires_a_valid_relation_and_records_require_it(api) -> None:
+    test_client, repository, introspector = api
+    resource_id = _register(test_client)
+    records = f"/api/v1/data-resources/{resource_id}/records"
+    blocked = test_client.get(records, headers=_auth(DISCOVER_ROLE))
+    assert blocked.status_code == 409
+    assert blocked.json()["error"]["code"] == "resource_inactive"
+    assert introspector.records.reads == []
+    enabled = test_client.patch(
+        f"/api/v1/data-resources/{resource_id}/status",
+        json={"is_active": True},
+        headers=_auth(MANAGE_ROLE),
+    )
+    assert enabled.status_code == 200
+    assert enabled.json()["is_active"] is True
+    disabled = test_client.patch(
+        f"/api/v1/data-resources/{resource_id}/status",
+        json={"is_active": False},
+        headers=_auth(MANAGE_ROLE),
+    )
+    assert disabled.json()["is_active"] is False
+    assert repository.rows[resource_id].validation_status == "VALID"
+    missing = test_client.patch(
+        "/api/v1/data-resources/9/status",
+        json={"is_active": True},
+        headers=_auth(MANAGE_ROLE),
+    )
+    assert missing.status_code == 404
+    restored = test_client.patch(
+        f"/api/v1/data-resources/{resource_id}/status",
+        json={"is_active": True},
+        headers=_auth(MANAGE_ROLE),
+    )
+    assert restored.json()["is_active"] is True
+    introspector.missing.add("parcels")
+    failed = test_client.patch(
+        f"/api/v1/data-resources/{resource_id}/status",
+        json={"is_active": True},
+        headers=_auth(MANAGE_ROLE),
+    )
+    assert failed.json()["error"]["code"] == "object_not_found"
+    assert repository.rows[resource_id].is_active is False
+    introspector.missing.clear()
+    introspector.kind = "VIEW"
+    changed = test_client.patch(
+        f"/api/v1/data-resources/{resource_id}/status",
+        json={"is_active": True},
+        headers=_auth(MANAGE_ROLE),
+    )
+    assert changed.json()["error"]["code"] == "resource_not_valid"
+    assert repository.rows[resource_id].is_active is False
+    introspector.kind = "TABLE"
+    repository.sources[1] = _source(is_active=False)
+    quiet = test_client.patch(
+        f"/api/v1/data-resources/{resource_id}/status",
+        json={"is_active": False},
+        headers=_auth(MANAGE_ROLE),
+    )
+    assert quiet.status_code == 200
+    forbidden = test_client.patch(
+        f"/api/v1/data-resources/{resource_id}/status",
+        json={"is_active": True},
+        headers=_auth(DISCOVER_ROLE),
+    )
+    assert forbidden.status_code == 403
+
+
+def test_record_page_uses_the_key_visibility_and_display_srid(api) -> None:
+    test_client, repository, introspector = api
+    resource_id = _register(test_client)
+    headers = _auth(MANAGE_ROLE)
+    test_client.patch(
+        f"/api/v1/data-resources/{resource_id}/status",
+        json={"is_active": True},
+        headers=headers,
+    )
+    test_client.put(
+        f"/api/v1/data-resources/{resource_id}/columns/name/config",
+        json=_config(is_visible=False, is_editable=True, is_required=True),
+        headers=headers,
+    )
+    test_client.put(
+        f"/api/v1/data-resources/{resource_id}/columns/local_id/config",
+        json=_config(display_order=1, is_editable=False),
+        headers=headers,
+    )
+    test_client.put(
+        f"/api/v1/data-resources/{resource_id}/columns/geom/config",
+        json=_config(is_primary_geometry=True, is_editable=False),
+        headers=headers,
+    )
+    repository.rows[resource_id].display_srid = 97433
+    introspector.records.rows = [(1, '{"type":"Point","coordinates":[1,2]}', "AR", None, 7, "AR1")]
+    introspector.records.total = 1
+    listed = test_client.get(
+        f"/api/v1/data-resources/{resource_id}/records",
+        params={"limit": 1, "offset": 0, "sort_by": "local_id", "sort_order": "desc"},
+        headers=_auth(DISCOVER_ROLE),
+    )
+    assert listed.status_code == 200
+    body = listed.json()
+    assert body["limit"] == 1
+    assert body["offset"] == 0
+    assert body["total"] == 1
+    names = [column["name"] for column in body["columns"]]
+    assert names[0] == "local_id"
+    assert "name" not in names
+    geom = next(column for column in body["columns"] if column["name"] == "geom")
+    assert geom["is_primary_geometry"] is True
+    assert geom["geometry_srid"] == 4326
+    assert [cell["column"] for cell in body["items"][0]["values"]] == names
+    cells = {cell["column"]: cell["value"] for cell in body["items"][0]["values"]}
+    assert cells["geom"]["srid"] == 97433
+    assert cells["geom"]["geojson"]["type"] == "Point"
+    assert cells["loose"] is None
+    query = introspector.records.reads[-1]
+    assert query.order[0] == ("local_id", "desc")
+    assert ("country_code", "asc") in query.order
+    planned = {column.name: column for column in query.columns}
+    assert "name" not in planned
+    assert planned["geom"].transform is True
+    assert planned["geom"].output_srid == 97433
+    assert planned["loose"].transform is False
+    assert planned["loose"].output_srid is None
+    reads = len(introspector.records.reads)
+    repository.enabled[1] = set()
+    disabled_schema = test_client.get(
+        f"/api/v1/data-resources/{resource_id}/records",
+        headers=_auth(DISCOVER_ROLE),
+    )
+    assert disabled_schema.json()["error"]["code"] == "schema_not_allowed"
+    assert len(introspector.records.reads) == reads
+    repository.enabled[1] = {"gis"}
+    repository.sources[1] = _source(is_active=False)
+    inactive_source = test_client.get(
+        f"/api/v1/data-resources/{resource_id}/records",
+        headers=_auth(DISCOVER_ROLE),
+    )
+    assert inactive_source.json()["error"]["code"] == "source_inactive"
+
+
+def test_record_query_rejects_unstable_sorts_filters_and_injection(api) -> None:
+    test_client, repository, introspector = api
+    resource_id = _register(test_client)
+    view_id = _register(test_client, "parcel_names")
+    headers = _auth(MANAGE_ROLE)
+    discover = _auth(DISCOVER_ROLE)
+    test_client.patch(
+        f"/api/v1/data-resources/{resource_id}/status",
+        json={"is_active": True},
+        headers=headers,
+    )
+    test_client.patch(
+        f"/api/v1/data-resources/{view_id}/status",
+        json={"is_active": True},
+        headers=headers,
+    )
+    records = f"/api/v1/data-resources/{resource_id}/records"
+    view_records = f"/api/v1/data-resources/{view_id}/records"
+    unstable = test_client.get(view_records, headers=discover)
+    geometry = test_client.get(f"{records}?sort_by=geom", headers=discover)
+    unordered = test_client.get(f"{records}?sort_by=title", headers=discover)
+    missing = test_client.get(f"{records}?sort_by=absent", headers=discover)
+    incompatible = test_client.get(
+        records + '?filters=[{"column":"local_id","operator":"contains","value":"1"}]',
+        headers=discover,
+    )
+    payload = '[{"column":"name","operator":"eq","value":"\'; DROP TABLE gis.parcels; --"}]'
+    injected = test_client.get(records, params={"filters": payload}, headers=discover)
+    assert unstable.json()["error"]["code"] == "unstable_order"
+    assert geometry.json()["error"]["code"] == "sort_not_allowed"
+    assert unordered.json()["error"]["code"] == "sort_not_allowed"
+    assert missing.status_code == 404
+    assert incompatible.json()["error"]["code"] == "filter_not_allowed"
+    assert injected.status_code == 200
+    assert introspector.records.reads[-1].filters[0].value == "'; DROP TABLE gis.parcels; --"
+    assert "DROP TABLE" not in introspector.records.reads[-1].schema_name
+    owners_id = _register(test_client, "owners")
+    test_client.patch(
+        f"/api/v1/data-resources/{owners_id}/status",
+        json={"is_active": True},
+        headers=headers,
+    )
+    owners = test_client.get(
+        f"/api/v1/data-resources/{owners_id}/records",
+        headers=discover,
+    )
+    assert owners.status_code == 200
+    assert introspector.records.reads[-1].order == (("owner_id", "asc"),)
+    combined = (
+        '[{"column":"name","operator":"contains","value":"Parque"},'
+        '{"column":"code","operator":"is_null","value":false}]'
+    )
+    accepted = test_client.get(records, params={"filters": combined}, headers=discover)
+    assert accepted.status_code == 200
+    assert [item.operator for item in introspector.records.reads[-1].filters] == [
+        "contains",
+        "is_null",
+    ]
+    unknown = test_client.get(
+        records,
+        params={"filters": '[{"column":"name","operator":"like","value":"a"}]'},
+        headers=discover,
+    )
+    malformed = test_client.get(records, params={"filters": "{}"}, headers=discover)
+    assert unknown.json()["error"]["code"] == "validation_error"
+    assert malformed.json()["error"]["code"] == "validation_error"
+    oversized = test_client.get(f"{records}?limit=101", headers=discover)
+    assert oversized.status_code == 422
+    introspector.missing.add("parcels")
+    gone = test_client.get(records, headers=discover)
+    assert gone.json()["error"]["code"] == "object_not_found"
+    introspector.missing.clear()
+    repository.rows[resource_id].schema_name = "secret"
+    hidden = test_client.get(records, headers=discover)
+    assert hidden.json()["error"]["code"] == "schema_not_allowed"
+    repository.rows[resource_id].schema_name = "gis"
+    introspector.records.error = ConnectivityFailed()
+    failed = test_client.get(records, headers=discover)
+    assert failed.json()["error"]["code"] == "connectivity_failed"
+    assert test_client.get(records).status_code == 401
+    assert test_client.get(records, headers=headers).status_code == 403
+
+
+def test_compiled_record_sql_binds_filter_values() -> None:
+    from ide.modules.data_resources.records import (
+        RecordColumnPlan,
+        RecordFilterPlan,
+        RecordRead,
+        compile_record_query,
+    )
+
+    statement, parameters = compile_record_query(
+        RecordRead(
+            schema_name="gis",
+            object_name="parcels",
+            columns=(
+                RecordColumnPlan("name", "value", None, None, False),
+                RecordColumnPlan("geom", "geojson", 4326, 97433, True),
+            ),
+            filters=(
+                RecordFilterPlan("name", "contains", "'; DROP TABLE gis.parcels; --", None),
+                RecordFilterPlan("local_id", "eq", 2, "integer"),
+            ),
+            order=(("country_code", "asc"), ("local_id", "asc")),
+            limit=20,
+            offset=5,
+        )
+    )
+    rendered = statement.as_string(None)
+    assert "DROP TABLE" not in rendered
+    assert "ST_AsGeoJSON" in rendered
+    assert "ST_Transform" in rendered
+    assert "ctid" not in rendered
+    assert parameters == [
+        "%'; DROP TABLE gis.parcels; --%",
+        "2",
+        97433,
+        "%'; DROP TABLE gis.parcels; --%",
+        "2",
+        20,
+        5,
+    ]

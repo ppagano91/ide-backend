@@ -26,6 +26,8 @@ def test_openapi_document_is_generated(client) -> None:
         "/api/v1/data-resources/{resource_id}/columns",
         "/api/v1/data-resources/{resource_id}/columns/{column_name}/config",
         "/api/v1/data-resources/{resource_id}/display-srid",
+        "/api/v1/data-resources/{resource_id}/records",
+        "/api/v1/data-resources/{resource_id}/status",
         "/api/v1/data-resources/{resource_id}/verify",
     }
     health = document["paths"]["/health"]["get"]
@@ -61,6 +63,8 @@ def test_openapi_document_is_generated(client) -> None:
     column_config = "/api/v1/data-resources/{resource_id}/columns/{column_name}/config"
     assert document["paths"][column_config]["put"]["security"]
     assert document["paths"][column_config]["patch"]["security"]
+    assert document["paths"]["/api/v1/data-resources/{resource_id}/status"]["patch"]["security"]
+    assert document["paths"]["/api/v1/data-resources/{resource_id}/records"]["get"]["security"]
     assert document["paths"]["/api/v1/data-resources/{resource_id}/display-srid"]["patch"][
         "security"
     ]
