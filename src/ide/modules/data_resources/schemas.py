@@ -1,14 +1,42 @@
 """Request and response models for discovery and resource registration."""
 
+from __future__ import annotations
+
 import re
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ide.modules.data_resources.policy import IDENTIFIER
 
 _LANGUAGE = re.compile(r"^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$")
+
+
+def _language(language: str) -> None:
+    if _LANGUAGE.fullmatch(language) is None:
+        raise ValueError("A display name language is not a short language code.")
+
+
+def _label_text(language: str, label: str) -> str:
+    _language(language)
+    text = label.strip()
+    if not text or len(text) > 128:
+        raise ValueError("A display name must contain between 1 and 128 characters.")
+    return text
+
+
+def _replacement_labels(value: dict[str, str]) -> dict[str, str]:
+    if not value or len(value) > 8:
+        raise ValueError("Display names must contain between 1 and 8 labels.")
+    return {language: _label_text(language, label) for language, label in value.items()}
+
+
+def _display_order(value: int | None) -> int | None:
+    if value is not None and (value < 1 or value > 10000):
+        raise ValueError("Display order must be between 1 and 10000.")
+    return value
+
 
 Outcome = Literal["valid", "not_found", "incompatible", "unavailable"]
 
@@ -81,24 +109,63 @@ class ColumnConfigUpdate(BaseModel):
     def labels(cls, value: dict[str, str] | None) -> dict[str, str] | None:
         if value is None:
             return None
+        return _replacement_labels(value)
+
+    @field_validator("display_order")
+    @classmethod
+    def positive_order(cls, value: int | None) -> int | None:
+        return _display_order(value)
+
+
+class ColumnConfigPatch(BaseModel):
+    """Partial presentation change. Omitted properties keep their stored values.
+
+    ``display_names`` null clears every label. A null label inside the object
+    removes that language and leaves the others. Bool properties do not accept
+    null. ``display_order`` and ``is_required`` do.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    display_names: dict[str, str | None] | None = None
+    display_order: int | None = None
+    is_visible: bool | None = None
+    is_editable: bool | None = None
+    is_required: bool | None = None
+    is_primary_geometry: bool | None = None
+
+    @field_validator("display_names")
+    @classmethod
+    def partial_labels(
+        cls,
+        value: dict[str, str | None] | None,
+    ) -> dict[str, str | None] | None:
+        if value is None:
+            return None
         if not value or len(value) > 8:
             raise ValueError("Display names must contain between 1 and 8 labels.")
-        cleaned: dict[str, str] = {}
+        cleaned: dict[str, str | None] = {}
         for language, label in value.items():
-            if _LANGUAGE.fullmatch(language) is None:
-                raise ValueError("A display name language is not a short language code.")
-            text = label.strip()
-            if not text or len(text) > 128:
-                raise ValueError("A display name must contain between 1 and 128 characters.")
-            cleaned[language] = text
+            if label is None:
+                _language(language)
+                cleaned[language] = None
+            else:
+                cleaned[language] = _label_text(language, label)
         return cleaned
 
     @field_validator("display_order")
     @classmethod
     def positive_order(cls, value: int | None) -> int | None:
-        if value is not None and (value < 1 or value > 10000):
-            raise ValueError("Display order must be between 1 and 10000.")
-        return value
+        return _display_order(value)
+
+    @model_validator(mode="after")
+    def require_a_change(self) -> ColumnConfigPatch:
+        if not self.model_fields_set:
+            raise ValueError("The request must change at least one column property.")
+        for name in ("is_visible", "is_editable", "is_primary_geometry"):
+            if name in self.model_fields_set and getattr(self, name) is None:
+                raise ValueError("This column property does not accept null.")
+        return self
 
 
 class DisplaySridUpdate(BaseModel):

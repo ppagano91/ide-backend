@@ -919,3 +919,140 @@ def test_column_configuration_follows_source_and_resource_gates(api) -> None:
     )
     assert discover_write.status_code == 403
     assert manage_read.status_code == 403
+
+
+def _patch(test_client: TestClient, resource_id: int, column: str, body: dict[str, object]):
+    return test_client.patch(
+        f"/api/v1/data-resources/{resource_id}/columns/{column}/config",
+        json=body,
+        headers=_auth(MANAGE_ROLE),
+    )
+
+
+def test_patch_changes_only_the_supplied_properties(api) -> None:
+    test_client, _repository, _introspector = api
+    resource_id = _register(test_client)
+    path = f"/api/v1/data-resources/{resource_id}/columns/name/config"
+    created = test_client.put(
+        path,
+        json=_config(
+            display_names={"es": "Nombre", "en": "Name"},
+            display_order=4,
+            is_visible=True,
+            is_editable=True,
+            is_required=True,
+        ),
+        headers=_auth(MANAGE_ROLE),
+    )
+    assert created.status_code == 200
+    hidden = _patch(test_client, resource_id, "name", {"is_visible": False})
+    assert hidden.status_code == 200
+    body = hidden.json()
+    assert body["is_visible"] is False
+    assert body["display_names"] == {"es": "Nombre", "en": "Name"}
+    assert body["display_order"] == 4
+    assert body["is_editable"] is True
+    assert body["is_required"] is True
+    assert body["is_primary_geometry"] is False
+    ordered = _patch(test_client, resource_id, "name", {"display_order": 2, "is_editable": False})
+    assert ordered.json()["display_order"] == 2
+    assert ordered.json()["is_editable"] is False
+    assert ordered.json()["is_visible"] is False
+    assert ordered.json()["is_required"] is True
+    optional = _patch(test_client, resource_id, "name", {"is_required": None})
+    assert optional.json()["is_required"] is None
+    assert optional.json()["display_order"] == 2
+    renamed = _patch(
+        test_client,
+        resource_id,
+        "name",
+        {"display_names": {"es": "Nombre visible"}},
+    )
+    assert renamed.json()["display_names"] == {"es": "Nombre visible", "en": "Name"}
+    removed = _patch(test_client, resource_id, "name", {"display_names": {"en": None}})
+    assert removed.json()["display_names"] == {"es": "Nombre visible"}
+    cleared = _patch(test_client, resource_id, "name", {"display_names": None})
+    assert cleared.json()["display_names"] is None
+    assert cleared.json()["display_order"] == 2
+    assert cleared.json()["is_visible"] is False
+    unordered = _patch(test_client, resource_id, "name", {"display_order": None})
+    assert unordered.json()["display_order"] is None
+    assert unordered.json()["is_visible"] is False
+
+
+def test_patch_creates_defaults_and_put_still_replaces(api) -> None:
+    test_client, repository, _introspector = api
+    resource_id = _register(test_client)
+    created = _patch(test_client, resource_id, "name", {"is_visible": False})
+    assert created.status_code == 200
+    assert created.json()["configured"] is True
+    assert created.json()["is_visible"] is False
+    assert created.json()["is_editable"] is False
+    assert created.json()["is_required"] is None
+    assert created.json()["display_names"] is None
+    assert created.json()["display_order"] is None
+    assert created.json()["is_primary_geometry"] is False
+    assert len(repository.columns) == 1
+    replaced = test_client.put(
+        f"/api/v1/data-resources/{resource_id}/columns/name/config",
+        json=_config(display_names={"es": "Solo"}, is_visible=True),
+        headers=_auth(MANAGE_ROLE),
+    )
+    assert replaced.status_code == 200
+    assert replaced.json()["display_names"] == {"es": "Solo"}
+    assert replaced.json()["is_visible"] is True
+    assert replaced.json()["display_order"] == 2
+    languages = {code: code for code in ("es", "en", "pt", "fr", "de", "it", "nl", "sv")}
+    stored = test_client.put(
+        f"/api/v1/data-resources/{resource_id}/columns/name/config",
+        json=_config(display_names=languages),
+        headers=_auth(MANAGE_ROLE),
+    )
+    overflow = _patch(test_client, resource_id, "name", {"display_names": {"ca": "Geometria"}})
+    assert stored.status_code == 200
+    assert overflow.status_code == 422
+    assert overflow.json()["error"]["code"] == "display_names_invalid"
+    listed = test_client.get(
+        f"/api/v1/data-resources/{resource_id}/columns",
+        headers=_auth(DISCOVER_ROLE),
+    )
+    current = {column["name"]: column for column in listed.json()["columns"]}
+    assert current["name"]["display_names"] == languages
+
+
+def test_patch_rejects_empty_unknown_and_unsafe_changes(api) -> None:
+    test_client, repository, _introspector = api
+    resource_id = _register(test_client)
+    headers = _auth(MANAGE_ROLE)
+    path = f"/api/v1/data-resources/{resource_id}/columns/name/config"
+    empty = test_client.patch(path, json={}, headers=headers)
+    unknown = test_client.patch(path, json={"title": "Nombre"}, headers=headers)
+    blank = test_client.patch(path, json={"display_names": {"es": " "}}, headers=headers)
+    language = test_client.patch(
+        path,
+        json={"display_names": {"spanish": "Nombre"}},
+        headers=headers,
+    )
+    null_flag = test_client.patch(path, json={"is_visible": None}, headers=headers)
+    missing = _patch(test_client, resource_id, "absent", {"is_visible": False})
+    attribute = _patch(test_client, resource_id, "name", {"is_primary_geometry": True})
+    generated = _patch(test_client, resource_id, "title", {"is_editable": True})
+    assert empty.status_code == 422
+    assert empty.json()["error"]["code"] == "validation_error"
+    assert unknown.json()["error"]["code"] == "validation_error"
+    assert blank.json()["error"]["code"] == "validation_error"
+    assert language.json()["error"]["code"] == "validation_error"
+    assert null_flag.json()["error"]["code"] == "validation_error"
+    assert missing.json()["error"]["code"] == "column_not_found"
+    assert attribute.json()["error"]["code"] == "geometry_not_spatial"
+    assert generated.json()["error"]["code"] == "column_not_editable"
+    assert repository.columns == {}
+    first = _patch(test_client, resource_id, "geom", {"is_primary_geometry": True})
+    second = _patch(test_client, resource_id, "loose", {"is_primary_geometry": True})
+    assert first.status_code == 200
+    assert second.json()["error"]["code"] == "primary_geometry_conflict"
+    assert repository.primary_geometry(resource_id).column_name == "geom"
+    anonymous = test_client.patch(path, json={"is_visible": False})
+    forbidden = test_client.patch(path, json={"is_visible": False}, headers=_auth(DISCOVER_ROLE))
+    assert anonymous.status_code == 401
+    assert forbidden.status_code == 403

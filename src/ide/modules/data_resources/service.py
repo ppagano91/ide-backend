@@ -19,7 +19,11 @@ from ide.modules.data_resources.introspection import (
 from ide.modules.data_resources.models import DataResource, DataResourceColumn
 from ide.modules.data_resources.policy import IDENTIFIER, schema_is_reserved
 from ide.modules.data_resources.repository import DataResourceRepository
-from ide.modules.data_resources.schemas import ColumnConfigUpdate, DataResourceCreate
+from ide.modules.data_resources.schemas import (
+    ColumnConfigPatch,
+    ColumnConfigUpdate,
+    DataResourceCreate,
+)
 from ide.modules.data_sources.destinations import DestinationNotAllowed, DestinationPolicy
 from ide.modules.data_sources.models import DataSource
 from ide.modules.data_sources.secrets import (
@@ -195,30 +199,23 @@ class DataResourceService:
         data: ColumnConfigUpdate,
     ) -> PresentedColumn:
         resource, detail = self._structure(resource_id)
-        fact = next((column for column in detail.columns if column.name == column_name), None)
-        if fact is None:
+        return self._save_column(resource, detail, column_name, data)
+
+    def patch_column(
+        self,
+        resource_id: int,
+        column_name: str,
+        data: ColumnConfigPatch,
+    ) -> PresentedColumn:
+        resource, detail = self._structure(resource_id)
+        if _column_fact(detail, column_name) is None:
             raise DataResourceRejected("column_not_found")
-        geometry = _geometry(detail, column_name)
-        if data.is_primary_geometry and geometry is None:
-            raise DataResourceRejected("geometry_not_spatial")
-        if data.is_editable and not _structurally_editable(detail.object_type, fact):
-            raise DataResourceRejected("column_not_editable")
-        if data.is_primary_geometry:
-            current = self._repository.primary_geometry(resource.id)
-            if current is not None and current.column_name != column_name:
-                raise DataResourceRejected("primary_geometry_conflict")
-        row = self._repository.get_column(resource.id, column_name)
-        created = row is None
-        if row is None:
-            row = DataResourceColumn(resource_id=resource.id, column_name=column_name)
-        _apply_config(row, data)
+        stored = self._repository.get_column(resource.id, column_name)
         try:
-            saved = (
-                self._repository.add_column(row) if created else self._repository.save_column(row)
-            )
-        except IntegrityError as exc:
-            raise DataResourceRejected("primary_geometry_conflict") from exc
-        return _present(detail, fact, saved)
+            replacement = _patched_config(stored, data)
+        except ValueError as exc:
+            raise DataResourceRejected("display_names_invalid") from exc
+        return self._save_column(resource, detail, column_name, replacement)
 
     def set_display_srid(self, resource_id: int, display_srid: int | None) -> DataResource:
         resource = self._require_resource(resource_id)
@@ -325,6 +322,38 @@ class DataResourceService:
         source.is_active = False
         self._repository.save_source(source)
 
+    def _save_column(
+        self,
+        resource: DataResource,
+        detail: RelationDetail,
+        column_name: str,
+        data: ColumnConfigUpdate,
+    ) -> PresentedColumn:
+        fact = _column_fact(detail, column_name)
+        if fact is None:
+            raise DataResourceRejected("column_not_found")
+        geometry = _geometry(detail, column_name)
+        if data.is_primary_geometry and geometry is None:
+            raise DataResourceRejected("geometry_not_spatial")
+        if data.is_editable and not _structurally_editable(detail.object_type, fact):
+            raise DataResourceRejected("column_not_editable")
+        if data.is_primary_geometry:
+            current = self._repository.primary_geometry(resource.id)
+            if current is not None and current.column_name != column_name:
+                raise DataResourceRejected("primary_geometry_conflict")
+        row = self._repository.get_column(resource.id, column_name)
+        created = row is None
+        if row is None:
+            row = DataResourceColumn(resource_id=resource.id, column_name=column_name)
+        _apply_config(row, data)
+        try:
+            saved = (
+                self._repository.add_column(row) if created else self._repository.save_column(row)
+            )
+        except IntegrityError as exc:
+            raise DataResourceRejected("primary_geometry_conflict") from exc
+        return _present(detail, fact, saved)
+
     def _structure(self, resource_id: int) -> tuple[DataResource, RelationDetail]:
         resource = self._require_resource(resource_id)
         source = self._active_source(resource.source_id)
@@ -359,6 +388,64 @@ class DataResourceService:
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _column_fact(detail: RelationDetail, column_name: str) -> ColumnFact | None:
+    return next((column for column in detail.columns if column.name == column_name), None)
+
+
+def _patched_config(
+    stored: DataResourceColumn | None,
+    patch: ColumnConfigPatch,
+) -> ColumnConfigUpdate:
+    """Apply the fields the client sent on top of the stored preference or the defaults."""
+    changes = patch.model_dump(exclude_unset=True)
+    names = None if stored is None else stored.display_names
+    order = None if stored is None else stored.display_order
+    visible = True if stored is None else stored.is_visible
+    editable = False if stored is None else stored.is_editable
+    required = None if stored is None else stored.is_required
+    primary = False if stored is None else stored.is_primary_geometry
+    if "display_names" in changes:
+        names = _merge_display_names(names, changes["display_names"])
+    if "display_order" in changes:
+        order = changes["display_order"]
+    if "is_visible" in changes:
+        visible = bool(changes["is_visible"])
+    if "is_editable" in changes:
+        editable = bool(changes["is_editable"])
+    if "is_required" in changes:
+        required = changes["is_required"]
+    if "is_primary_geometry" in changes:
+        primary = bool(changes["is_primary_geometry"])
+    return ColumnConfigUpdate(
+        display_names=names,
+        display_order=order,
+        is_visible=visible,
+        is_editable=editable,
+        is_required=required,
+        is_primary_geometry=primary,
+    )
+
+
+def _merge_display_names(
+    current: dict[str, str] | None,
+    patch: dict[str, str | None] | None,
+) -> dict[str, str] | None:
+    """Replace every label, or merge one object. A null label removes that language."""
+    if patch is None:
+        return None
+    merged = dict(current or {})
+    for language, label in patch.items():
+        if label is None:
+            merged.pop(language, None)
+        else:
+            merged[language] = label
+    if not merged:
+        return None
+    if len(merged) > 8:
+        raise ValueError("Display names must contain between 1 and 8 labels.")
+    return merged
 
 
 def _geometry(detail: RelationDetail, column_name: str) -> GeometryFact | None:

@@ -13,6 +13,7 @@ from ide.modules.auth.identity import AuthenticatedUser, Permission
 from ide.modules.data_resources.introspection import PostgresIntrospector
 from ide.modules.data_resources.repository import DataResourceRepository
 from ide.modules.data_resources.schemas import (
+    ColumnConfigPatch,
     ColumnConfigUpdate,
     ColumnResponse,
     DataResourceCreate,
@@ -94,6 +95,11 @@ _ERRORS = {
         422,
         "column_not_editable",
         "The column cannot be marked editable.",
+    ),
+    "display_names_invalid": (
+        422,
+        "display_names_invalid",
+        "Display names must contain between 1 and 8 labels.",
     ),
     "srid_not_found": (
         422,
@@ -306,6 +312,23 @@ def configure_resource_column(
 ) -> ResourceColumnResponse:
     """Store presentation preferences. The external column is not altered."""
     column = _call(lambda: service.configure_column(resource_id, column_name, payload))
+    return _column_response(column)
+
+
+@router.patch(
+    "/{resource_id}/columns/{column_name}/config",
+    response_model=ResourceColumnResponse,
+    summary="Actualizar configuración de columna",
+)
+def patch_resource_column(
+    resource_id: Annotated[int, Path(ge=1)],
+    column_name: Annotated[str, Path(pattern=_NAME)],
+    payload: ColumnConfigPatch,
+    _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
+    service: Annotated[DataResourceService, Depends(get_data_resource_service)],
+) -> ResourceColumnResponse:
+    """Change the supplied preferences and keep every omitted property."""
+    column = _call(lambda: service.patch_column(resource_id, column_name, payload))
     return _column_response(column)
 
 
