@@ -72,6 +72,8 @@ def test_catalog_models_register_the_catalog_tables() -> None:
             "geonetwork_instance",
             "geoserver_instance",
             "data_source_schema",
+            "auth_transaction",
+            "auth_session",
         )
     }
     assert ide.modules.registry.Dataset.__tablename__ == "dataset"
@@ -84,6 +86,7 @@ def test_initial_revision_exists() -> None:
         "0001_internal_catalog.py",
         "0002_catalog_schema.py",
         "0003_source_schemas.py",
+        "0004_auth_sessions.py",
     ]
 
 

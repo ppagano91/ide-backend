@@ -92,9 +92,9 @@ def connection() -> Iterator[Connection]:
     if unexpected or not CATALOG_TABLES.issubset(tables):
         engine.dispose()
         pytest.skip("The local database does not contain only the catalog schema.")
-    if revision != ["0003_source_schemas"]:
+    if revision != ["0004_auth_sessions"]:
         engine.dispose()
-        pytest.skip("The local database is not at revision 0003_source_schemas.")
+        pytest.skip("The local database is not at revision 0004_auth_sessions.")
 
     with engine.connect() as db_connection:
         transaction = db_connection.begin()

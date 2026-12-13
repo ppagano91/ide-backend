@@ -30,6 +30,8 @@ EXPECTED_TABLES = {
     "geonetwork_instance",
     "geoserver_instance",
     "data_source_schema",
+    "auth_transaction",
+    "auth_session",
 }
 
 
@@ -120,6 +122,9 @@ def test_record_uuid_is_text_and_timestamps_are_timezone_aware() -> None:
     assert type(metadata.c.record_uuid.type).__name__ == "String"
     for table in Base.metadata.tables.values():
         assert table.c.created_at.type.timezone is True
+        if table.name == "auth_transaction":
+            assert "updated_at" not in table.c
+            continue
         assert table.c.updated_at.type.timezone is True
 
 

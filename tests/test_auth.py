@@ -231,9 +231,35 @@ def test_identity_uses_subject_and_hides_email(client) -> None:
         "subject": SUBJECT,
         "issuer": ISSUER,
         "permissions": ["data_sources:manage"],
+        "display_name": "person",
     }
+    assert "email" not in body
     assert "person@example.com" not in response.text
     assert token not in response.text
+    assert body["display_name"] != SUBJECT
+
+
+def test_display_name_prefers_name_then_username_then_email(client) -> None:
+    test_client, _jwks, _endpoint = client
+    named = test_client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {_token(_claims(name='Ana Pérez'))}"},
+    )
+    email_only = test_client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {_token(_claims(preferred_username=None, name=None))}"},
+    )
+    unnamed = test_client.get(
+        "/api/v1/auth/me",
+        headers={
+            "Authorization": (
+                "Bearer " + _token(_claims(preferred_username=None, name=None, email=None))
+            )
+        },
+    )
+    assert named.json()["display_name"] == "Ana Pérez"
+    assert email_only.json()["display_name"] == "person@example.com"
+    assert unnamed.json()["display_name"] is None
 
 
 def test_authenticated_user_without_a_mapped_role_is_forbidden(client) -> None:

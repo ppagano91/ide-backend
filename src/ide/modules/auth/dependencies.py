@@ -9,10 +9,14 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.requests import HTTPConnection
 
 from ide.core.config import Settings
+from ide.core.database import get_session_factory
 from ide.core.exceptions import IdeError
+from ide.modules.auth.bff import AuthFlow, AuthFlowError
 from ide.modules.auth.errors import AuthenticationUnavailable, InvalidAccessToken
 from ide.modules.auth.identity import AuthenticatedUser, Permission
 from ide.modules.auth.jwks import JwksClient
+from ide.modules.auth.oidc import OidcClient
+from ide.modules.auth.repository import PostgresAuthRepository
 from ide.modules.auth.tokens import authenticate
 
 logger = logging.getLogger(__name__)
@@ -34,14 +38,14 @@ class AccessTokenScheme(HTTPBearer):
         if header is None:
             return None
         scheme, separator, token = header.partition(" ")
-        if separator != " " or scheme.lower() != "bearer":
-            return None
         if (
-            not token
+            separator != " "
+            or scheme.lower() != "bearer"
+            or not token
             or any(character.isspace() for character in token)
             or len(token) > _MAX_TOKEN_LENGTH
         ):
-            return None
+            raise _unauthenticated()
         return HTTPAuthorizationCredentials(scheme=scheme, credentials=token)
 
 
@@ -50,28 +54,45 @@ _access_token_scheme = AccessTokenScheme()
 
 def get_access_token(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_access_token_scheme)],
-) -> str:
-    """Return the bearer token or reject the request."""
+) -> str | None:
+    """Return a bearer token when the header is present."""
     if credentials is None:
-        raise _unauthenticated()
+        return None
     return credentials.credentials
 
 
 def get_current_user(
     request: Request,
-    token: Annotated[str, Depends(get_access_token)],
+    token: Annotated[str | None, Depends(get_access_token)],
 ) -> AuthenticatedUser:
-    """Validate the access token and return the authenticated caller."""
+    """Validate a bearer token or, when it is absent, the BFF session cookie."""
     settings: Settings = request.app.state.settings
-    if not settings.authentication_configured:
+    if token is not None:
+        if not settings.authentication_configured:
+            raise _unauthenticated()
+        try:
+            return authenticate(token, settings, _jwks_client(request, settings))
+        except AuthenticationUnavailable:
+            logger.warning("Authentication could not be verified.")
+            raise _unavailable() from None
+        except InvalidAccessToken as exc:
+            logger.info("Rejected access token reason=%s", exc.reason)
+            raise _unauthenticated() from None
+    cookie = request.cookies.get(settings.auth_cookie_name)
+    if not cookie:
         raise _unauthenticated()
     try:
-        return authenticate(token, settings, _jwks_client(request, settings))
-    except AuthenticationUnavailable:
-        logger.warning("Authentication could not be verified.")
-        raise _unavailable() from None
-    except InvalidAccessToken as exc:
-        logger.info("Rejected access token reason=%s", exc.reason)
+        return get_auth_flow(request).restore(
+            cookie,
+            mutating=request.method in {"POST", "PUT", "PATCH", "DELETE"},
+            csrf_token=request.headers.get("x-csrf-token"),
+        )
+    except AuthFlowError as exc:
+        if exc.code == "csrf_required":
+            raise _csrf_required() from None
+        if exc.code == "authentication_unavailable":
+            logger.warning("Authentication could not be verified.")
+            raise _unavailable() from None
         raise _unauthenticated() from None
 
 
@@ -86,6 +107,19 @@ def require_permission(permission: Permission) -> Callable[..., AuthenticatedUse
         return user
 
     return enforce
+
+
+def get_auth_flow(request: Request) -> AuthFlow:
+    """Build the browser login flow, reusing a repository or OIDC client pinned on the app."""
+    settings: Settings = request.app.state.settings
+    repository = getattr(request.app.state, "auth_repository", None)
+    if repository is None:
+        repository = PostgresAuthRepository(get_session_factory())
+    oidc = getattr(request.app.state, "oidc_client", None)
+    if oidc is None:
+        oidc = OidcClient(settings)
+        request.app.state.oidc_client = oidc
+    return AuthFlow(settings, repository, oidc, _jwks_client(request, settings))
 
 
 def _jwks_client(request: Request, settings: Settings) -> JwksClient:
@@ -113,6 +147,14 @@ def _forbidden() -> IdeError:
     return IdeError(
         "You do not have permission to perform this action.",
         code="forbidden",
+        status_code=403,
+    )
+
+
+def _csrf_required() -> IdeError:
+    return IdeError(
+        "A CSRF token is required.",
+        code="csrf_required",
         status_code=403,
     )
 

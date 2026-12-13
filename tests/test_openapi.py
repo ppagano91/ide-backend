@@ -11,6 +11,10 @@ def test_openapi_document_is_generated(client) -> None:
     assert set(document["paths"]) == {
         "/health",
         "/api/v1/auth/me",
+        "/api/v1/auth/login",
+        "/api/v1/auth/callback",
+        "/api/v1/auth/session",
+        "/api/v1/auth/logout",
         "/api/v1/data-sources",
         "/api/v1/data-sources/{source_id}",
         "/api/v1/data-sources/{source_id}/status",
@@ -35,6 +39,15 @@ def test_openapi_document_is_generated(client) -> None:
     registration = document["paths"]["/api/v1/data-sources"]["post"]
     assert "security" not in health
     assert identity["security"]
+    for public_path in (
+        "/api/v1/auth/login",
+        "/api/v1/auth/callback",
+        "/api/v1/auth/session",
+        "/api/v1/auth/logout",
+    ):
+        for operation in document["paths"][public_path].values():
+            if isinstance(operation, dict) and "operationId" in operation:
+                assert "security" not in operation
     assert registration["security"]
     for method in ("get", "patch", "delete"):
         assert document["paths"]["/api/v1/data-sources/{source_id}"][method]["security"]

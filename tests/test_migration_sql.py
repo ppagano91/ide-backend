@@ -30,6 +30,8 @@ def test_upgrade_sql_creates_the_catalog_without_dropping_tables() -> None:
     assert "GEOMETRY(" not in normalized
     assert "POSTGIS" not in normalized
     assert normalized.count("SET SCHEMA IDE_CATALOG") == 8
+    assert "CREATE TABLE IDE_CATALOG.AUTH_SESSION" in normalized
+    assert "CREATE TABLE IDE_CATALOG.AUTH_TRANSACTION" in normalized
     assert "CREATE SCHEMA IF NOT EXISTS IDE_CATALOG" in normalized
     assert "REVOKE ALL ON SCHEMA IDE_CATALOG FROM PUBLIC" in normalized
 

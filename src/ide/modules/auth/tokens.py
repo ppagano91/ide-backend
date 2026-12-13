@@ -1,10 +1,13 @@
 """Verify an access token and build the authenticated caller.
 
-Signature checks happen before any claim is trusted. ID tokens are rejected:
-a header ``typ`` of ``JWT`` must also carry the Keycloak access-token claim
-``typ=Bearer``. A header ``typ`` of ``at+jwt`` is an access token by itself.
+Signature checks happen before any claim is trusted. ID tokens are rejected by
+``authenticate``: a header ``typ`` of ``JWT`` must also carry the Keycloak
+access-token claim ``typ=Bearer``. A header ``typ`` of ``at+jwt`` is an access
+token by itself. ``validate_id_token`` is the only path that accepts an ID token.
 """
 
+import hashlib
+import secrets
 from collections.abc import Mapping
 
 import jwt
@@ -13,6 +16,7 @@ from jwt import (
     ExpiredSignatureError,
     ImmatureSignatureError,
     InvalidAlgorithmError,
+    InvalidAudienceError,
     InvalidIssuerError,
     InvalidSignatureError,
     InvalidTokenError,
@@ -35,6 +39,49 @@ _MAX_SUBJECT_LENGTH = 256
 
 def authenticate(token: str, settings: Settings, jwks: JwksClient) -> AuthenticatedUser:
     """Return the caller represented by a verified access token."""
+    header_type, decoded = _verified_claims(token, settings, jwks, audience=None)
+    _require_access_token(header_type, decoded)
+    _require_audience(decoded, settings.oidc_audiences)
+    return AuthenticatedUser(
+        subject=_subject(decoded),
+        issuer=settings.oidc_issuer,
+        permissions=granted_permissions(decoded, settings),
+        display_name=_display_name(decoded),
+    )
+
+
+def validate_id_token(
+    token: str,
+    settings: Settings,
+    jwks: JwksClient,
+    *,
+    audience: str,
+    nonce_hash: str,
+) -> str:
+    """Return the subject of an ID token bound to this login's nonce."""
+    _header_type, decoded = _verified_claims(token, settings, jwks, audience=audience)
+    presented = decoded.get("nonce")
+    if not isinstance(presented, str) or len(presented) > 512:
+        raise InvalidAccessToken("nonce")
+    if not secrets.compare_digest(_sha256(presented), nonce_hash):
+        raise InvalidAccessToken("nonce")
+    party = decoded.get("azp")
+    if party is not None and party != audience:
+        raise InvalidAccessToken("authorized_party")
+    return _subject(decoded)
+
+
+def _sha256(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _verified_claims(
+    token: str,
+    settings: Settings,
+    jwks: JwksClient,
+    *,
+    audience: str | None,
+) -> tuple[str, dict[str, object]]:
     if not settings.authentication_configured:
         raise InvalidAccessToken("not_configured")
     header = _header(token)
@@ -57,25 +104,29 @@ def authenticate(token: str, settings: Settings, jwks: JwksClient) -> Authentica
         raise InvalidAccessToken("unknown_key") from exc
     except AuthenticationUnavailable:
         raise
+    options = {
+        "require": ["exp", "iss", "sub", "aud"],
+        "verify_aud": audience is not None,
+        "verify_signature": True,
+    }
+    decode_args: dict[str, object] = {
+        "algorithms": [algorithm],
+        "issuer": settings.oidc_issuer,
+        "leeway": settings.oidc_clock_skew_seconds,
+        "options": options,
+    }
+    if audience is not None:
+        decode_args["audience"] = audience
     try:
-        decoded = jwt.decode(
-            token,
-            signing_key,
-            algorithms=[algorithm],
-            issuer=settings.oidc_issuer,
-            leeway=settings.oidc_clock_skew_seconds,
-            options={
-                "require": ["exp", "iss", "sub", "aud"],
-                "verify_aud": False,
-                "verify_signature": True,
-            },
-        )
+        decoded = jwt.decode(token, signing_key, **decode_args)  # type: ignore[arg-type]
     except ExpiredSignatureError as exc:
         raise InvalidAccessToken("expired") from exc
     except ImmatureSignatureError as exc:
         raise InvalidAccessToken("not_yet_valid") from exc
     except InvalidIssuerError as exc:
         raise InvalidAccessToken("issuer") from exc
+    except InvalidAudienceError as exc:
+        raise InvalidAccessToken("audience") from exc
     except InvalidSignatureError as exc:
         raise InvalidAccessToken("signature") from exc
     except InvalidAlgorithmError as exc:
@@ -84,16 +135,29 @@ def authenticate(token: str, settings: Settings, jwks: JwksClient) -> Authentica
         raise InvalidAccessToken("malformed") from exc
     if not isinstance(decoded, dict):
         raise InvalidAccessToken("malformed")
-    _require_access_token(header_type, decoded)
-    _require_audience(decoded, settings.oidc_audiences)
-    subject = decoded.get("sub")
+    return header_type, decoded
+
+
+def _display_name(claims: Mapping[str, object]) -> str | None:
+    """Prefer name, then preferred_username, then email. Never the subject."""
+    for key in ("name", "preferred_username", "email"):
+        value = claims.get(key)
+        if not isinstance(value, str):
+            continue
+        label = " ".join(value.split())
+        if not label or len(label) > _MAX_SUBJECT_LENGTH:
+            continue
+        if any(ord(character) < 32 for character in label):
+            continue
+        return label
+    return None
+
+
+def _subject(claims: Mapping[str, object]) -> str:
+    subject = claims.get("sub")
     if not isinstance(subject, str) or not subject.strip() or len(subject) > _MAX_SUBJECT_LENGTH:
         raise InvalidAccessToken("subject")
-    return AuthenticatedUser(
-        subject=subject,
-        issuer=settings.oidc_issuer,
-        permissions=granted_permissions(decoded, settings),
-    )
+    return subject
 
 
 def _header(token: str) -> dict[str, object]:

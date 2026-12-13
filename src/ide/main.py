@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from ide import __version__
 from ide.api.router import build_api_router
@@ -20,11 +21,18 @@ from ide.core.logging import configure_logging
 
 logger = logging.getLogger(__name__)
 
+# Methods and headers the API already accepts. Authorization is intentionally
+# absent: browser calls use the session cookie, and Bearer stays a non-browser path.
+_CORS_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+_CORS_HEADERS = ["Accept", "Content-Type", "X-CSRF-Token", "X-Request-ID"]
+_CORS_EXPOSE_HEADERS = ["X-Request-ID"]
+
 API_DESCRIPTION = (
     "API de la Infraestructura de Datos Espaciales. "
     "Expone la verificación de vida del proceso, la documentación OpenAPI "
     "y la administración de conexiones y recursos externos registrados. "
-    "No emite tokens ni modifica bases geográficas externas."
+    "No acepta contraseñas ni modifica bases geográficas externas. "
+    "Los tokens del proveedor permanecen en el servidor."
 )
 
 
@@ -34,14 +42,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     configure_logging(resolved.log_level)
     if _oidc_configuration_is_partial(resolved):
         logger.warning("OIDC configuration is incomplete. Protected routes will reject requests.")
+    if _bff_configuration_is_partial(resolved):
+        logger.warning("Browser login configuration is incomplete. The session cookie is disabled.")
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         yield
-        jwks_client = getattr(application.state, "jwks_client", None)
-        close = getattr(jwks_client, "close", None)
-        if callable(close):
-            close()
+        for name in ("jwks_client", "oidc_client"):
+            client = getattr(application.state, name, None)
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
 
     application = FastAPI(
         title="IDE API",
@@ -78,15 +89,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             {
                 "name": "auth",
                 "description": (
-                    "Identidad derivada de un access token validado. "
-                    "No emite tokens ni acepta contraseñas."
+                    "Identidad derivada de un access token o de una cookie de sesión HttpOnly. "
+                    "Los tokens del proveedor permanecen en el servidor. "
+                    "No acepta contraseñas."
                 ),
             },
         ],
     )
     application.state.settings = resolved
     register_exception_handlers(application)
+    # Registered after correlation so CORS runs first and can mark error responses.
     application.add_middleware(CorrelationIdMiddleware)
+    _add_cors(application, resolved)
     application.include_router(build_api_router(), prefix=resolved.api_v1_prefix)
 
     @application.get(
@@ -100,6 +114,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return HealthResponse(status="ok")
 
     return application
+
+
+def _add_cors(application: FastAPI, settings: Settings) -> None:
+    """Allow explicit browser origins to call the API with the session cookie.
+
+    Settings rejects a wildcard, so credentialed responses never use
+    ``Access-Control-Allow-Origin: *``.
+    """
+    origins = settings.cors_allowed_origins
+    if not origins:
+        return
+    logger.info("Browser origins allowed to call the API: %s", ", ".join(origins))
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(origins),
+        allow_credentials=True,
+        allow_methods=_CORS_METHODS,
+        allow_headers=_CORS_HEADERS,
+        expose_headers=_CORS_EXPOSE_HEADERS,
+        max_age=600,
+    )
+
+
+def _bff_configuration_is_partial(settings: Settings) -> bool:
+    values = (
+        settings.oidc_client_id,
+        settings.oidc_client_secret,
+        settings.oidc_redirect_uri,
+        settings.auth_frontend_url,
+        settings.auth_session_key,
+    )
+    present = sum(value is not None for value in values)
+    return present not in {0, len(values)} or (
+        present == len(values) and not settings.authentication_configured
+    )
 
 
 def _oidc_configuration_is_partial(settings: Settings) -> bool:

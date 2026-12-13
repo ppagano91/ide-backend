@@ -1,7 +1,7 @@
 """Authenticated caller.
 
-``subject`` is the stable ``sub`` claim. Display name and email are not
-identifiers and are not retained.
+``subject`` is the stable ``sub`` claim. ``display_name`` is only a presentation
+label taken from the verified token. It is not an identifier and it is not stored.
 """
 
 from dataclasses import dataclass
@@ -23,3 +23,4 @@ class AuthenticatedUser:
     subject: str
     issuer: str
     permissions: frozenset[Permission]
+    display_name: str | None = None

@@ -4,6 +4,7 @@ Importing this module does not open a database connection and does not start
 FastAPI.
 """
 
+from ide.modules.auth.models import AuthSession, AuthTransaction
 from ide.modules.data_resources.models import DataResource, DataResourceColumn
 from ide.modules.data_sources.models import DataSource, DataSourceSchema
 from ide.modules.datasets.models import Dataset
@@ -11,6 +12,8 @@ from ide.modules.geonetwork.models import DatasetMetadata, GeonetworkInstance
 from ide.modules.geoserver.models import DatasetPublication, GeoserverInstance
 
 __all__ = [
+    "AuthSession",
+    "AuthTransaction",
     "DataResource",
     "DataResourceColumn",
     "DataSource",
