@@ -135,6 +135,8 @@ _ERRORS = {
         "geometry_unavailable",
         "Geometry cannot be read as GeoJSON.",
     ),
+    "query_timeout": (422, "query_timeout", "The record query timed out."),
+    "record_read_failed": (422, "record_read_failed", "The records could not be read."),
 }
 
 

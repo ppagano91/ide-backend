@@ -1176,6 +1176,7 @@ def test_record_page_uses_the_key_visibility_and_display_srid(api) -> None:
         headers=headers,
     )
     repository.rows[resource_id].display_srid = 97433
+    introspector.known_srids.add(97433)
     introspector.records.rows = [(1, '{"type":"Point","coordinates":[1,2]}', "AR", None, 7, "AR1")]
     introspector.records.total = 1
     listed = test_client.get(
@@ -1224,6 +1225,67 @@ def test_record_page_uses_the_key_visibility_and_display_srid(api) -> None:
         headers=_auth(DISCOVER_ROLE),
     )
     assert inactive_source.json()["error"]["code"] == "source_inactive"
+
+
+def test_missing_source_srid_returns_rows_without_transform(api) -> None:
+    test_client, repository, introspector = api
+    introspector.extra["local_markers"] = RelationDetail(
+        schema_name="gis",
+        object_name="local_markers",
+        object_type="TABLE",
+        columns=(
+            ColumnFact("id_arbol", "integer", False, 1),
+            ColumnFact("geom", "geometry(Point,97433)", True, 2),
+        ),
+        primary_key=None,
+        foreign_keys=(),
+        geometries=(GeometryFact("geom", "geometry", "POINT", 97433, 2),),
+    )
+    resource_id = _register(test_client, "local_markers")
+    test_client.patch(
+        f"/api/v1/data-resources/{resource_id}/status",
+        json={"is_active": True},
+        headers=_auth(MANAGE_ROLE),
+    )
+    repository.rows[resource_id].display_srid = 4326
+    introspector.records.rows = [(7, '{"type":"Point","coordinates":[1,2]}')]
+    introspector.records.total = 2
+    listed = test_client.get(
+        f"/api/v1/data-resources/{resource_id}/records",
+        params={"limit": 1, "offset": 0, "sort_by": "id_arbol", "sort_order": "asc"},
+        headers=_auth(DISCOVER_ROLE),
+    )
+    assert listed.status_code == 200
+    body = listed.json()
+    assert body["total"] == 2
+    assert body["pagination_stable"] is False
+    cells = {cell["column"]: cell["value"] for cell in body["items"][0]["values"]}
+    assert cells["id_arbol"] == 7
+    assert cells["geom"]["srid"] == 97433
+    assert cells["geom"]["geojson"]["coordinates"] == [1, 2]
+    planned = {column.name: column for column in introspector.records.reads[-1].columns}
+    assert planned["geom"].transform is False
+    assert planned["geom"].output_srid == 97433
+
+
+def test_geometry_internal_error_is_not_connectivity() -> None:
+    from ide.modules.data_resources.records import _geometry_message
+
+    class Diag:
+        message_primary = "Cannot find SRID (97433) in spatial_ref_sys"
+
+    class Missing(Exception):
+        diag = Diag()
+        sqlstate = "XX000"
+
+    class Other:
+        class Nested:
+            message_primary = "could not find pathkey item to sort"
+
+        diag = Nested()
+
+    assert _geometry_message(Missing()) is True
+    assert _geometry_message(Other()) is False
 
 
 def test_record_query_rejects_unstable_sorts_filters_and_injection(api) -> None:
@@ -1504,6 +1566,7 @@ def test_compiled_record_sql_binds_filter_values() -> None:
     rendered = statement.as_string(None)
     assert "DROP TABLE" not in rendered
     assert "ST_AsGeoJSON" in rendered
+    assert ", 6, 0)" in rendered
     assert "ST_Transform" in rendered
     assert "ctid" not in rendered
     assert parameters == [

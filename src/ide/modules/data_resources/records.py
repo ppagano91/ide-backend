@@ -14,6 +14,7 @@ from typing import Literal, Protocol
 import psycopg
 from psycopg import sql
 
+from ide.core.security import redact_sensitive_text
 from ide.modules.data_resources.introspection import ConnectivityFailed
 from ide.modules.data_sources.privileges import PrivilegeRejected, assert_restricted
 
@@ -59,6 +60,14 @@ class RecordRead:
 
 class GeometryReadFailed(Exception):
     """PostGIS could not represent a geometry as GeoJSON."""
+
+
+class RecordTimeout(Exception):
+    """The read exceeded the configured statement timeout."""
+
+
+class RecordExecutionFailed(Exception):
+    """The statement failed after the database had already answered."""
 
 
 class RecordReader(Protocol):
@@ -107,12 +116,23 @@ class PostgresRecordReader:
         ) as connection:
             try:
                 fetched = connection.execute(statement, parameters).fetchall()
+            except psycopg.errors.QueryCanceled as exc:
+                _log_failure(exc)
+                raise RecordTimeout from None
             except psycopg.errors.UndefinedFunction as exc:
                 _log_failure(exc)
                 raise GeometryReadFailed from None
-            except psycopg.Error as exc:
+            except psycopg.errors.InternalError as exc:
+                _log_failure(exc)
+                if _geometry_message(exc):
+                    raise GeometryReadFailed from None
+                raise RecordExecutionFailed from None
+            except psycopg.OperationalError as exc:
                 _log_failure(exc)
                 raise ConnectivityFailed from None
+            except psycopg.Error as exc:
+                _log_failure(exc)
+                raise RecordExecutionFailed from None
         return _rows(fetched, len(query.columns))
 
     @contextmanager
@@ -228,7 +248,8 @@ def _geojson(column: RecordColumnPlan, parameters: list[object]) -> sql.Composab
     if column.transform:
         geometry = sql.SQL("ST_Transform({}, %s)").format(geometry)
         parameters.append(column.output_srid)
-    return sql.SQL("CASE WHEN {} IS NULL THEN NULL ELSE ST_AsGeoJSON({}, 6) END").format(
+    # The third argument is options 0: coordinates only, without a CRS lookup.
+    return sql.SQL("CASE WHEN {} IS NULL THEN NULL ELSE ST_AsGeoJSON({}, 6, 0) END").format(
         attribute,
         geometry,
     )
@@ -287,5 +308,21 @@ def _rows(
     return rows, total
 
 
+def _geometry_message(exc: BaseException) -> bool:
+    diag = getattr(exc, "diag", None)
+    primary = getattr(diag, "message_primary", None) if diag is not None else None
+    text = str(primary or "").lower()
+    markers = ("spatial_ref_sys", "lwgeom", "geojson", "st_transform", "invalid geometry", "geos ")
+    return any(marker in text for marker in markers)
+
+
 def _log_failure(exc: BaseException) -> None:
-    logger.warning("External record read failed error=%s", type(exc).__name__)
+    diag = getattr(exc, "diag", None)
+    primary = getattr(diag, "message_primary", None) if diag is not None else None
+    detail = redact_sensitive_text(str(primary or "")).replace("\n", " ")[:180]
+    logger.warning(
+        "External record read failed error=%s sqlstate=%s detail=%s",
+        type(exc).__name__,
+        getattr(exc, "sqlstate", None),
+        detail,
+    )

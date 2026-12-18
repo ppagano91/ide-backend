@@ -1,5 +1,6 @@
 """Use cases for discovering and registering external relations."""
 
+import logging
 import re
 from base64 import b64encode
 from collections.abc import Callable
@@ -26,9 +27,11 @@ from ide.modules.data_resources.policy import IDENTIFIER, schema_is_reserved
 from ide.modules.data_resources.records import (
     GeometryReadFailed,
     RecordColumnPlan,
+    RecordExecutionFailed,
     RecordFilterPlan,
     RecordRead,
     RecordReader,
+    RecordTimeout,
 )
 from ide.modules.data_resources.repository import DataResourceRepository
 from ide.modules.data_resources.schemas import (
@@ -47,6 +50,8 @@ from ide.modules.data_sources.secrets import (
 )
 from ide.modules.data_sources.service import InternalCatalog
 from ide.modules.states import ValidationStatus
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,7 +328,10 @@ class DataResourceService:
         stable = _stable_columns(presented, detail)
         order = _record_order(presented, stable, sort_by, sort_order)
         planned_filters = tuple(_record_filter(presented, item) for item in filters)
-        columns = tuple(_record_column(column, resource.display_srid) for column in visible)
+        columns = self._readable_geometries(
+            source,
+            tuple(_record_column(column, resource.display_srid) for column in visible),
+        )
         query = RecordRead(
             schema_name=resource.schema_name,
             object_name=resource.object_name,
@@ -337,6 +345,10 @@ class DataResourceService:
             fetched, total = self._read_page(source, query)
         except GeometryReadFailed as exc:
             raise DataResourceRejected("geometry_unavailable") from exc
+        except RecordTimeout as exc:
+            raise DataResourceRejected("query_timeout") from exc
+        except RecordExecutionFailed as exc:
+            raise DataResourceRejected("record_read_failed") from exc
         items = tuple(
             ListedRecord(
                 values=tuple(
@@ -454,6 +466,64 @@ class DataResourceService:
             "password": password,
             "catalog_role": self._catalog.role_name,
         }
+
+    def _readable_geometries(
+        self,
+        source: DataSource,
+        columns: tuple[RecordColumnPlan, ...],
+    ) -> tuple[RecordColumnPlan, ...]:
+        """Keep stored coordinates when PostGIS cannot transform the source SRID."""
+        required = {
+            srid
+            for column in columns
+            if column.transform
+            for srid in (column.source_srid, column.output_srid)
+            if srid is not None
+        }
+        missing = self._missing_srids(source, required)
+        if not missing:
+            return columns
+        logger.warning(
+            "Geometry transform skipped because an SRID is absent from spatial_ref_sys srids=%s",
+            ",".join(str(srid) for srid in sorted(missing)),
+        )
+        adjusted: list[RecordColumnPlan] = []
+        for column in columns:
+            blocked = column.transform and (
+                column.source_srid in missing or column.output_srid in missing
+            )
+            if blocked:
+                adjusted.append(
+                    RecordColumnPlan(
+                        column.name,
+                        column.kind,
+                        column.source_srid,
+                        column.source_srid,
+                        False,
+                    )
+                )
+            else:
+                adjusted.append(column)
+        return tuple(adjusted)
+
+    def _missing_srids(self, source: DataSource, srids: set[int]) -> set[int]:
+        if not srids:
+            return set()
+        password = self._password(source)
+        target = self._target(source, password)
+        missing: set[int] = set()
+        for srid in srids:
+
+            def lookup(srid: int = srid) -> bool:
+                return self._introspector.spatial_reference_exists(**target, srid=srid)
+
+            try:
+                available = self._discover(source, lookup)
+            except SpatialCatalogUnavailable:
+                available = False
+            if not available:
+                missing.add(srid)
+        return missing
 
     def _read_page(
         self,

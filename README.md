@@ -58,6 +58,8 @@ El descubrimiento usa una fuente activa: `GET /api/v1/data-sources/{id}/schemas`
 
 `PATCH /api/v1/data-resources/{id}/status` exige `data_resources:manage` y activa el recurso solo después de la verificación existente. `GET /api/v1/data-resources/{id}/records` exige `data_resources:discover` y lee una página del objeto ya registrado. El cliente no elige esquema ni tabla. El detalle está en el informe de la Fase 2.5.
 
+`/api/v1/datasets` exige `datasets:manage`. Crea, lista y actualiza datasets del catálogo interno. Cada dataset identifica un solo recurso registrado. El alta queda `INACTIVE` y `PRIVATE`. No abre la base externa, no crea publicaciones y no expone el dataset al público. El detalle está en el informe de la Fase 4.
+
 ## Pruebas y lint
 
 ```powershell

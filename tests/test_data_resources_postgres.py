@@ -171,6 +171,99 @@ def test_discovery_reads_postgis_catalogs_without_changing_rows() -> None:
         )
         assert "buildings" in {row.object_name for row in relations_after}
 
+        with target_engine.begin() as connection:
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO spatial_ref_sys (srid, auth_name, auth_srid, proj4text, srtext)
+                    SELECT 97433, auth_name, 97433, proj4text, srtext
+                    FROM spatial_ref_sys
+                    WHERE srid = 4326
+                    """
+                )
+            )
+            connection.execute(
+                text(
+                    """
+                    CREATE TABLE gis.local_markers (
+                        id_arbol integer NOT NULL,
+                        geom geometry(Point, 97433)
+                    )
+                    """
+                )
+            )
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO gis.local_markers (id_arbol, geom)
+                    VALUES
+                        (1, ST_SetSRID(ST_MakePoint(1, 2), 97433)),
+                        (2, ST_SetSRID(ST_MakePoint(3, 4), 97433))
+                    """
+                )
+            )
+            connection.execute(text("DELETE FROM spatial_ref_sys WHERE srid = 97433"))
+            connection.execute(text(f"GRANT SELECT ON gis.local_markers TO {READER_ROLE}"))
+        markers = service.register(
+            DataResourceCreate(source_id=source_id, schema_name="gis", object_name="local_markers")
+        )
+        service.set_resource_active(markers.id, is_active=True)
+        missing_srid = service.list_records(
+            markers.id,
+            limit=1,
+            offset=0,
+            sort_by="id_arbol",
+            sort_order="asc",
+            filters=(),
+        )
+        assert missing_srid.total == 2
+        assert missing_srid.pagination_stable is False
+        first_marker = dict(missing_srid.items[0].values)
+        assert first_marker["id_arbol"] == 1
+        assert first_marker["geom"]["srid"] == 97433
+        assert first_marker["geom"]["geojson"]["coordinates"] == [1, 2]
+        second_marker = service.list_records(
+            markers.id,
+            limit=1,
+            offset=1,
+            sort_by="id_arbol",
+            sort_order="asc",
+            filters=(),
+        )
+        assert dict(second_marker.items[0].values)["id_arbol"] == 2
+        service.set_display_srid(markers.id, 4326)
+        kept = service.list_records(
+            markers.id,
+            limit=20,
+            offset=0,
+            sort_by="id_arbol",
+            sort_order="asc",
+            filters=(),
+        )
+        kept_geom = dict(kept.items[0].values)["geom"]
+        assert kept_geom["srid"] == 97433
+        assert kept_geom["geojson"]["coordinates"] == [1, 2]
+        with target_engine.begin() as connection:
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO spatial_ref_sys (srid, auth_name, auth_srid, proj4text, srtext)
+                    SELECT 97433, auth_name, 97433, proj4text, srtext
+                    FROM spatial_ref_sys
+                    WHERE srid = 4326
+                    """
+                )
+            )
+        transformed_marker = service.list_records(
+            markers.id,
+            limit=1,
+            offset=0,
+            sort_by="id_arbol",
+            sort_order="asc",
+            filters=(),
+        )
+        assert dict(transformed_marker.items[0].values)["geom"]["srid"] == 4326
+
         registered = service.register(
             DataResourceCreate(source_id=source_id, schema_name="gis", object_name="parcels")
         )

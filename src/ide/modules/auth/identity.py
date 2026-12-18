@@ -14,6 +14,7 @@ class Permission(StrEnum):
     DATA_SOURCES_MANAGE = "data_sources:manage"
     DATA_RESOURCES_DISCOVER = "data_resources:discover"
     DATA_RESOURCES_MANAGE = "data_resources:manage"
+    DATASETS_MANAGE = "datasets:manage"
 
 
 @dataclass(frozen=True, slots=True)

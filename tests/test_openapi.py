@@ -33,6 +33,11 @@ def test_openapi_document_is_generated(client) -> None:
         "/api/v1/data-resources/{resource_id}/records",
         "/api/v1/data-resources/{resource_id}/status",
         "/api/v1/data-resources/{resource_id}/verify",
+        "/api/v1/datasets",
+        "/api/v1/datasets/resources",
+        "/api/v1/datasets/{dataset_id}",
+        "/api/v1/datasets/{dataset_id}/resources",
+        "/api/v1/datasets/{dataset_id}/status",
     }
     health = document["paths"]["/health"]["get"]
     identity = document["paths"]["/api/v1/auth/me"]["get"]
