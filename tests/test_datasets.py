@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import pytest
 from fastapi.testclient import TestClient
 
+from access_support import grant_roles
 from ide.main import create_app
 from ide.modules.auth.jwks import JwksClient
 from ide.modules.data_resources.models import DataResource
@@ -137,6 +138,7 @@ def api() -> Iterator[tuple[TestClient, MemoryRepository]]:
     repository = MemoryRepository()
     repository.resources[4] = _resource(4, "parcels")
     repository.resources[5] = _resource(5, "roads", active=True)
+    grant_roles(application, settings.auth_permission_roles)
     application.state.jwks_client = JwksClient(
         "https://idp.example/realms/ide/protocol/openid-connect/certs",
         timeout_seconds=1,

@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter
 
+from ide.modules.access.router import router as access_router
 from ide.modules.auth.router import router as auth_router
 from ide.modules.data_resources.router import discovery as resource_discovery_router
 from ide.modules.data_resources.router import router as data_resource_router
@@ -17,4 +18,5 @@ def build_api_router() -> APIRouter:
     router.include_router(resource_discovery_router)
     router.include_router(data_resource_router)
     router.include_router(dataset_router)
+    router.include_router(access_router)
     return router

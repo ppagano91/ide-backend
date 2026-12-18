@@ -49,6 +49,7 @@ class SessionView:
     csrf_token: str
     expires_at: datetime
     display_name: str | None = None
+    roles: frozenset[str] = frozenset()
 
 
 class AuthFlow:
@@ -161,6 +162,7 @@ class AuthFlow:
             csrf_token=stored.csrf_token,
             expires_at=stored.expires_at,
             display_name=user.display_name,
+            roles=user.roles,
         )
 
     def logout(self, cookie: str | None, csrf_token: str | None) -> str:

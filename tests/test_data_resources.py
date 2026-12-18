@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
 
+from access_support import grant_roles
 from ide.main import create_app
 from ide.modules.auth.jwks import JwksClient
 from ide.modules.data_resources.introspection import (
@@ -337,6 +338,7 @@ def api() -> Iterator[tuple[TestClient, MemoryRepository, FakeIntrospector]]:
     introspector = FakeIntrospector()
     records = FakeRecords()
     introspector.records = records  # type: ignore[attr-defined]
+    grant_roles(application, settings.auth_permission_roles)
     application.state.jwks_client = JwksClient(
         "https://idp.example/realms/ide/protocol/openid-connect/certs",
         timeout_seconds=1,
@@ -438,6 +440,7 @@ def test_empty_allow_list_returns_no_schemas_without_connecting() -> None:
     repository = MemoryRepository()
     repository.sources[1] = _source()
     introspector = FakeIntrospector()
+    grant_roles(application, settings.auth_permission_roles)
     application.state.jwks_client = JwksClient(
         "https://idp.example/realms/ide/protocol/openid-connect/certs",
         timeout_seconds=1,

@@ -32,6 +32,11 @@ EXPECTED_TABLES = {
     "data_source_schema",
     "auth_transaction",
     "auth_session",
+    "app_user",
+    "access_profile",
+    "permission",
+    "user_profile",
+    "profile_permission",
 }
 
 
@@ -43,6 +48,9 @@ def test_registry_contains_only_the_catalog_tables() -> None:
 
 def test_primary_keys_are_bigint_identities() -> None:
     for table in Base.metadata.tables.values():
+        if "id" not in table.c:
+            assert table.primary_key.columns
+            continue
         assert table.c.id.primary_key
         assert isinstance(table.c.id.type, BigInteger)
         assert table.c.id.identity is not None
@@ -121,6 +129,8 @@ def test_record_uuid_is_text_and_timestamps_are_timezone_aware() -> None:
     assert metadata.c.record_uuid.type.length == 128
     assert type(metadata.c.record_uuid.type).__name__ == "String"
     for table in Base.metadata.tables.values():
+        if "created_at" not in table.c:
+            continue
         assert table.c.created_at.type.timezone is True
         if table.name == "auth_transaction":
             assert "updated_at" not in table.c

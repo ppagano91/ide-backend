@@ -9,19 +9,31 @@ from enum import StrEnum
 
 
 class Permission(StrEnum):
-    """Application permission granted only by an explicit role mapping."""
+    """Functional permission stored in the internal catalog."""
 
     DATA_SOURCES_MANAGE = "data_sources:manage"
     DATA_RESOURCES_DISCOVER = "data_resources:discover"
     DATA_RESOURCES_MANAGE = "data_resources:manage"
     DATASETS_MANAGE = "datasets:manage"
+    USERS_MANAGE = "users:manage"
+    PROFILES_MANAGE = "profiles:manage"
+
+
+ADMIN_PERMISSIONS = frozenset({Permission.USERS_MANAGE, Permission.PROFILES_MANAGE})
 
 
 @dataclass(frozen=True, slots=True)
 class AuthenticatedUser:
-    """Caller proven by a verified access token."""
+    """Caller proven by a verified access token.
+
+    ``permissions`` stay empty until the catalog resolves the user's profiles.
+    Identity claims never grant a functional permission by themselves.
+    """
 
     subject: str
     issuer: str
     permissions: frozenset[Permission]
     display_name: str | None = None
+    email: str | None = None
+    active: bool = True
+    roles: frozenset[str] = frozenset()

@@ -18,6 +18,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
+from access_support import grant_roles
 from ide.core.database import CATALOG_SCHEMA
 from ide.main import create_app
 from ide.modules.auth.bff import AuthFlow
@@ -152,6 +153,7 @@ def _application(settings, repository, provider: Provider, endpoint: JwksEndpoin
     application.state.jwks_client = jwks
     application.state.auth_repository = repository
     application.state.oidc_client = OidcClient(settings, transport=provider.transport())
+    grant_roles(application, settings.auth_permission_roles)
     manage = require_permission(Permission.DATA_SOURCES_MANAGE)
 
     @application.post("/api/v1/permission-checks/data-sources")
@@ -576,6 +578,7 @@ def test_existing_bearer_access_still_works_without_a_session() -> None:
         transport=endpoint.transport(),
     )
     application.state.jwks_client = jwks
+    grant_roles(application, _settings().auth_permission_roles)
     with TestClient(application) as test_client:
         login = test_client.get("/api/v1/auth/login")
         identity = test_client.get(

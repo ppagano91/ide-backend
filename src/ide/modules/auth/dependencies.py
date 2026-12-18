@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Annotated
 
 from fastapi import Depends, Request
@@ -11,6 +12,7 @@ from starlette.requests import HTTPConnection
 from ide.core.config import Settings
 from ide.core.database import get_session_factory
 from ide.core.exceptions import IdeError
+from ide.modules.access.directory import AccessDirectory, PostgresAccessDirectory
 from ide.modules.auth.bff import AuthFlow, AuthFlowError
 from ide.modules.auth.errors import AuthenticationUnavailable, InvalidAccessToken
 from ide.modules.auth.identity import AuthenticatedUser, Permission
@@ -71,18 +73,19 @@ def get_current_user(
         if not settings.authentication_configured:
             raise _unauthenticated()
         try:
-            return authenticate(token, settings, _jwks_client(request, settings))
+            user = authenticate(token, settings, _jwks_client(request, settings))
         except AuthenticationUnavailable:
             logger.warning("Authentication could not be verified.")
             raise _unavailable() from None
         except InvalidAccessToken as exc:
             logger.info("Rejected access token reason=%s", exc.reason)
             raise _unauthenticated() from None
+        return authorize(request, user)
     cookie = request.cookies.get(settings.auth_cookie_name)
     if not cookie:
         raise _unauthenticated()
     try:
-        return get_auth_flow(request).restore(
+        user = get_auth_flow(request).restore(
             cookie,
             mutating=request.method in {"POST", "PUT", "PATCH", "DELETE"},
             csrf_token=request.headers.get("x-csrf-token"),
@@ -94,6 +97,25 @@ def get_current_user(
             logger.warning("Authentication could not be verified.")
             raise _unavailable() from None
         raise _unauthenticated() from None
+    return authorize(request, user)
+
+
+def authorize(request: Request, user: AuthenticatedUser) -> AuthenticatedUser:
+    """Replace token permissions with the catalog grant for this identity."""
+    directory = _access_directory(request)
+    try:
+        grant = directory.resolve(
+            issuer=user.issuer,
+            subject=user.subject,
+            display_name=user.display_name,
+            email=user.email,
+            roles=user.roles,
+        )
+    except Exception:
+        logger.warning("Authorization could not be resolved.")
+        raise _unavailable() from None
+    permissions = grant.permissions if grant.active else frozenset()
+    return replace(user, permissions=permissions, active=grant.active)
 
 
 def require_permission(permission: Permission) -> Callable[..., AuthenticatedUser]:
@@ -102,11 +124,35 @@ def require_permission(permission: Permission) -> Callable[..., AuthenticatedUse
     def enforce(
         user: Annotated[AuthenticatedUser, Depends(get_current_user)],
     ) -> AuthenticatedUser:
+        if not user.active:
+            raise _disabled()
         if permission not in user.permissions:
             raise _forbidden()
         return user
 
     return enforce
+
+
+def require_any_permission(*permissions: Permission) -> Callable[..., AuthenticatedUser]:
+    """Allow a caller who holds at least one of the listed permissions."""
+
+    def enforce(
+        user: Annotated[AuthenticatedUser, Depends(get_current_user)],
+    ) -> AuthenticatedUser:
+        if not user.active:
+            raise _disabled()
+        if not any(permission in user.permissions for permission in permissions):
+            raise _forbidden()
+        return user
+
+    return enforce
+
+
+def _access_directory(request: Request) -> AccessDirectory:
+    existing = getattr(request.app.state, "access_directory", None)
+    if existing is not None:
+        return existing
+    return PostgresAccessDirectory(get_session_factory())
 
 
 def get_auth_flow(request: Request) -> AuthFlow:
@@ -147,6 +193,14 @@ def _forbidden() -> IdeError:
     return IdeError(
         "You do not have permission to perform this action.",
         code="forbidden",
+        status_code=403,
+    )
+
+
+def _disabled() -> IdeError:
+    return IdeError(
+        "The user is disabled.",
+        code="user_disabled",
         status_code=403,
     )
 

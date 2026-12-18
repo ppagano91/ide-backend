@@ -38,6 +38,14 @@ def test_openapi_document_is_generated(client) -> None:
         "/api/v1/datasets/{dataset_id}",
         "/api/v1/datasets/{dataset_id}/resources",
         "/api/v1/datasets/{dataset_id}/status",
+        "/api/v1/users",
+        "/api/v1/users/{user_id}",
+        "/api/v1/users/{user_id}/status",
+        "/api/v1/users/{user_id}/profiles/{profile_id}",
+        "/api/v1/profiles",
+        "/api/v1/profiles/{profile_id}",
+        "/api/v1/profiles/{profile_id}/permissions/{permission_code}",
+        "/api/v1/permissions",
     }
     health = document["paths"]["/health"]["get"]
     identity = document["paths"]["/api/v1/auth/me"]["get"]

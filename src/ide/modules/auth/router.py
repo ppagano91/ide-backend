@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from ide.core.exceptions import IdeError
 from ide.modules.auth.bff import AuthFlowError
-from ide.modules.auth.dependencies import get_auth_flow, get_current_user
+from ide.modules.auth.dependencies import authorize, get_auth_flow, get_current_user
 from ide.modules.auth.identity import AuthenticatedUser
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -26,6 +26,7 @@ class AuthenticatedUserResponse(BaseModel):
     issuer: str
     permissions: list[str] = Field(default_factory=list)
     display_name: str | None = None
+    is_active: bool = True
 
 
 @router.get(
@@ -46,6 +47,7 @@ def read_current_user(
         issuer=user.issuer,
         permissions=sorted(permission.value for permission in user.permissions),
         display_name=user.display_name,
+        is_active=user.active,
     )
 
 
@@ -59,6 +61,7 @@ class SessionResponse(BaseModel):
     csrf_token: str | None = None
     expires_at: datetime | None = None
     display_name: str | None = None
+    is_active: bool | None = None
 
 
 class LogoutResponse(BaseModel):
@@ -116,14 +119,25 @@ def read_session(request: Request, response: Response) -> SessionResponse:
         raise _flow_error(exc) from None
     if view is None:
         return SessionResponse(authenticated=False)
+    user = authorize(
+        request,
+        AuthenticatedUser(
+            subject=view.subject,
+            issuer=view.issuer,
+            permissions=frozenset(),
+            display_name=view.display_name,
+            roles=view.roles,
+        ),
+    )
     return SessionResponse(
         authenticated=True,
-        subject=view.subject,
-        issuer=view.issuer,
-        permissions=list(view.permissions),
+        subject=user.subject,
+        issuer=user.issuer,
+        permissions=sorted(permission.value for permission in user.permissions),
         csrf_token=view.csrf_token,
         expires_at=view.expires_at,
-        display_name=view.display_name,
+        display_name=user.display_name,
+        is_active=user.active,
     )
 
 

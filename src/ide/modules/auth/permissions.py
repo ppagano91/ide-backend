@@ -1,25 +1,17 @@
-"""Map trusted role claims to application permissions.
+"""Read role claims from a verified token.
 
-A role grants a permission only when that role is listed for the permission.
-Missing claims, unknown roles, and generic names such as ``admin`` grant
-nothing unless the configuration names them explicitly.
+Roles are identity data. They do not grant functional permissions. The catalog
+is the only source of those permissions.
 """
 
 from collections.abc import Mapping
 
 from ide.core.config import Settings
-from ide.modules.auth.identity import Permission
 
 
-def granted_permissions(claims: Mapping[str, object], settings: Settings) -> frozenset[Permission]:
-    """Return the permissions authorized by the configured role names."""
-    roles = _roles_at(claims, settings.oidc_roles_claim)
-    granted: set[Permission] = set()
-    for permission in Permission:
-        allowed = settings.auth_permission_roles.get(permission.value, ())
-        if roles.intersection(allowed):
-            granted.add(permission)
-    return frozenset(granted)
+def token_roles(claims: Mapping[str, object], settings: Settings) -> frozenset[str]:
+    """Return the role names present at the configured claim path."""
+    return _roles_at(claims, settings.oidc_roles_claim)
 
 
 def _roles_at(claims: Mapping[str, object], path: str) -> frozenset[str]:

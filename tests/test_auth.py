@@ -14,6 +14,7 @@ from fastapi import Depends
 from fastapi.testclient import TestClient
 from jwt.algorithms import RSAAlgorithm
 
+from access_support import grant_roles
 from ide.core.config import Settings
 from ide.main import create_app
 from ide.modules.auth.dependencies import require_permission
@@ -121,6 +122,7 @@ def client(endpoint: JwksEndpoint) -> Iterator[tuple[TestClient, JwksClient, Jwk
         transport=endpoint.transport(),
     )
     application.state.jwks_client = jwks
+    grant_roles(application, _settings().auth_permission_roles)
     manage_data_sources = require_permission(Permission.DATA_SOURCES_MANAGE)
 
     @application.get("/api/v1/permission-checks/data-sources")
@@ -232,6 +234,7 @@ def test_identity_uses_subject_and_hides_email(client) -> None:
         "issuer": ISSUER,
         "permissions": ["data_sources:manage"],
         "display_name": "person",
+        "is_active": True,
     }
     assert "email" not in body
     assert "person@example.com" not in response.text

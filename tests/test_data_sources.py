@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy.exc import IntegrityError
 
+from access_support import grant_roles
 from ide.main import create_app
 from ide.modules.auth.jwks import JwksClient
 from ide.modules.data_sources.connectivity import (
@@ -155,6 +156,7 @@ def api(tmp_path) -> Iterator[tuple[TestClient, MemoryRepository, FakeProbe]]:
     store = LocalEncryptedStore(tmp_path, bytes(range(32)))
     repository.secrets = store  # type: ignore[attr-defined]
     repository.secret_dir = tmp_path  # type: ignore[attr-defined]
+    grant_roles(application, settings.auth_permission_roles)
     application.state.jwks_client = JwksClient(
         "https://idp.example/realms/ide/protocol/openid-connect/certs",
         timeout_seconds=1,
@@ -710,6 +712,7 @@ def test_json_allow_list_accepts_only_the_configured_endpoint(tmp_path, monkeypa
     probe = FakeProbe()
     store = LocalEncryptedStore(tmp_path, bytes(range(32)))
     repository.secret_dir = tmp_path  # type: ignore[attr-defined]
+    grant_roles(application, settings.auth_permission_roles)
     application.state.jwks_client = JwksClient(
         "https://idp.example/realms/ide/protocol/openid-connect/certs",
         timeout_seconds=1,

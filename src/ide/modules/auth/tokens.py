@@ -31,7 +31,7 @@ from ide.modules.auth.errors import (
 )
 from ide.modules.auth.identity import AuthenticatedUser
 from ide.modules.auth.jwks import JwksClient
-from ide.modules.auth.permissions import granted_permissions
+from ide.modules.auth.permissions import token_roles
 
 _ACCESS_HEADER_TYPES = frozenset({"jwt", "at+jwt"})
 _MAX_SUBJECT_LENGTH = 256
@@ -45,8 +45,10 @@ def authenticate(token: str, settings: Settings, jwks: JwksClient) -> Authentica
     return AuthenticatedUser(
         subject=_subject(decoded),
         issuer=settings.oidc_issuer,
-        permissions=granted_permissions(decoded, settings),
+        permissions=frozenset(),
         display_name=_display_name(decoded),
+        email=_email(decoded),
+        roles=token_roles(decoded, settings),
     )
 
 
@@ -151,6 +153,19 @@ def _display_name(claims: Mapping[str, object]) -> str | None:
             continue
         return label
     return None
+
+
+def _email(claims: Mapping[str, object]) -> str | None:
+    """Return a presentable email claim, or none. It is not an identifier."""
+    value = claims.get("email")
+    if not isinstance(value, str):
+        return None
+    label = value.strip()
+    if not label or len(label) > 256 or "@" not in label:
+        return None
+    if any(ord(character) < 32 or character.isspace() for character in label):
+        return None
+    return label
 
 
 def _subject(claims: Mapping[str, object]) -> str:
