@@ -86,6 +86,27 @@ class DataResourcePage(BaseModel):
     total: int
 
 
+class QueryableResourceResponse(BaseModel):
+    """Resource identity a reader may use to open a record query."""
+
+    id: int
+    schema_name: str
+    object_name: str
+    object_type: str
+    source_name: str
+    is_active: bool
+    available: bool
+
+
+class QueryableResourcePage(BaseModel):
+    """One page of resources visible to a reader."""
+
+    items: list[QueryableResourceResponse]
+    limit: int
+    offset: int
+    total: int
+
+
 class DataResourceVerification(DataResourceResponse):
     """Verification outcome. ``unavailable`` keeps the previous conclusive status."""
 

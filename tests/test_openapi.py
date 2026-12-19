@@ -26,6 +26,8 @@ def test_openapi_document_is_generated(client) -> None:
         "/api/v1/data-sources/{source_id}/resources",
         "/api/v1/data-sources/{source_id}/resources/{schema_name}/{object_name}",
         "/api/v1/data-resources",
+        "/api/v1/data-resources/queryable",
+        "/api/v1/data-resources/queryable/{resource_id}",
         "/api/v1/data-resources/{resource_id}",
         "/api/v1/data-resources/{resource_id}/columns",
         "/api/v1/data-resources/{resource_id}/columns/{column_name}/config",
@@ -82,6 +84,8 @@ def test_openapi_document_is_generated(client) -> None:
     for path in discovery_paths:
         assert document["paths"][path]["get"]["security"]
     assert document["paths"]["/api/v1/data-resources"]["get"]["security"]
+    assert document["paths"]["/api/v1/data-resources/queryable"]["get"]["security"]
+    assert document["paths"]["/api/v1/data-resources/queryable/{resource_id}"]["get"]["security"]
     assert document["paths"]["/api/v1/data-resources"]["post"]["security"]
     assert document["paths"]["/api/v1/data-resources/{resource_id}"]["get"]["security"]
     assert document["paths"]["/api/v1/data-resources/{resource_id}/verify"]["post"]["security"]

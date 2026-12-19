@@ -81,6 +81,19 @@ class ColumnListing:
     columns: tuple[PresentedColumn, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class QueryableResource:
+    """Catalog fields a reader needs to choose a resource."""
+
+    id: int
+    schema_name: str
+    object_name: str
+    object_type: str
+    source_name: str
+    is_active: bool
+    available: bool
+
+
 class DataResourceRejected(Exception):
     """A use case refused the operation. The router maps ``code`` to HTTP."""
 
@@ -155,6 +168,42 @@ class DataResourceService:
 
     def get_registered(self, resource_id: int) -> DataResource:
         return self._require_resource(resource_id)
+
+    def list_queryable(
+        self,
+        *,
+        source_id: int | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[QueryableResource], int]:
+        rows, total = self._repository.list_resources(
+            source_id=source_id,
+            limit=limit,
+            offset=offset,
+        )
+        return [self._queryable(row) for row in rows], total
+
+    def get_queryable(self, resource_id: int) -> QueryableResource:
+        return self._queryable(self._require_resource(resource_id))
+
+    def _queryable(self, resource: DataResource) -> QueryableResource:
+        source = self._repository.get_source(resource.source_id)
+        enabled = set(self._repository.enabled_schema_names(resource.source_id))
+        available = (
+            resource.is_active
+            and source is not None
+            and source.is_active
+            and resource.schema_name in enabled
+        )
+        return QueryableResource(
+            id=resource.id,
+            schema_name=resource.schema_name,
+            object_name=resource.object_name,
+            object_type=resource.object_type,
+            source_name="" if source is None else source.name,
+            is_active=resource.is_active,
+            available=available,
+        )
 
     def list_schemas(
         self,

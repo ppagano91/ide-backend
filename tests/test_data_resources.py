@@ -1581,3 +1581,73 @@ def test_compiled_record_sql_binds_filter_values() -> None:
         20,
         5,
     ]
+
+
+def test_queryable_resources_are_readable_without_administration(api) -> None:
+    test_client, repository, _introspector = api
+    resource_id = _register(test_client)
+    inactive_id = _register(test_client, "parcel_names")
+    headers = _auth(MANAGE_ROLE)
+    discover = _auth(DISCOVER_ROLE)
+    test_client.patch(
+        f"/api/v1/data-resources/{resource_id}/status",
+        json={"is_active": True},
+        headers=headers,
+    )
+    listed = test_client.get("/api/v1/data-resources/queryable", headers=discover)
+    assert listed.status_code == 200
+    body = listed.json()
+    assert body["total"] == 2
+    active = next(item for item in body["items"] if item["id"] == resource_id)
+    inactive = next(item for item in body["items"] if item["id"] == inactive_id)
+    assert active["schema_name"] == "gis"
+    assert active["object_name"] == "parcels"
+    assert active["source_name"] == "cadastre"
+    assert active["available"] is True
+    assert inactive["available"] is False
+    assert inactive["is_active"] is False
+    rendered = listed.text
+    assert "credential" not in rendered
+    assert "password" not in rendered
+    assert "203.0.113.10" not in rendered
+    assert "reader" not in rendered
+    detail = test_client.get(f"/api/v1/data-resources/queryable/{resource_id}", headers=discover)
+    assert detail.status_code == 200
+    assert detail.json()["id"] == resource_id
+    records = test_client.get(f"/api/v1/data-resources/{resource_id}/records", headers=discover)
+    assert records.status_code == 200
+    names = test_client.get(f"/api/v1/data-resources/{inactive_id}/records", headers=discover)
+    assert names.status_code == 409
+    assert names.json()["error"]["code"] == "resource_inactive"
+    assert test_client.get("/api/v1/data-resources", headers=discover).status_code == 403
+    assert (
+        test_client.get(f"/api/v1/data-resources/{resource_id}", headers=discover).status_code
+        == 403
+    )
+    assert test_client.get("/api/v1/data-resources/queryable").status_code == 401
+    assert test_client.get(f"/api/v1/data-resources/{resource_id}/records").status_code == 401
+    forbidden = test_client.get(
+        "/api/v1/data-resources/queryable",
+        headers=_auth("ide-data-sources-manager"),
+    )
+    assert forbidden.status_code == 403
+    assert (
+        test_client.get(
+            f"/api/v1/data-resources/{resource_id}/records",
+            headers=_auth("ide-data-sources-manager"),
+        ).status_code
+        == 403
+    )
+    repository.enabled[1] = set()
+    hidden = test_client.get(f"/api/v1/data-resources/queryable/{resource_id}", headers=discover)
+    assert hidden.json()["available"] is False
+    repository.enabled[1] = {"gis"}
+    repository.sources[1].is_active = False
+    unavailable = test_client.get(
+        f"/api/v1/data-resources/queryable/{resource_id}",
+        headers=discover,
+    )
+    assert unavailable.json()["available"] is False
+    records = test_client.get(f"/api/v1/data-resources/{resource_id}/records", headers=discover)
+    assert records.status_code == 409
+    assert records.json()["error"]["code"] == "source_inactive"

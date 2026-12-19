@@ -30,6 +30,8 @@ from ide.modules.data_resources.schemas import (
     ForeignKeyResponse,
     GeometryResponse,
     KeyResponse,
+    QueryableResourcePage,
+    QueryableResourceResponse,
     RecordCell,
     RecordColumnView,
     RecordFilter,
@@ -44,6 +46,7 @@ from ide.modules.data_resources.service import (
     DataResourceRejected,
     DataResourceService,
     PresentedColumn,
+    QueryableResource,
     RecordListing,
 )
 from ide.modules.data_sources.destinations import DestinationPolicy
@@ -268,6 +271,42 @@ def describe_relation(
             for column in detail.geometries
         ],
     )
+
+
+@router.get(
+    "/queryable",
+    response_model=QueryableResourcePage,
+    summary="Listar recursos consultables",
+)
+def list_queryable_resources(
+    _: Annotated[AuthenticatedUser, Depends(_DISCOVER)],
+    service: Annotated[DataResourceService, Depends(get_data_resource_service)],
+    source_id: Annotated[int | None, Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> QueryableResourcePage:
+    """Return registered resources a reader can identify. Credentials stay hidden."""
+    rows, total = service.list_queryable(source_id=source_id, limit=limit, offset=offset)
+    return QueryableResourcePage(
+        items=[_queryable_response(row) for row in rows],
+        limit=limit,
+        offset=offset,
+        total=total,
+    )
+
+
+@router.get(
+    "/queryable/{resource_id}",
+    response_model=QueryableResourceResponse,
+    summary="Detalle consultable",
+)
+def get_queryable_resource(
+    resource_id: Annotated[int, Path(ge=1)],
+    _: Annotated[AuthenticatedUser, Depends(_DISCOVER)],
+    service: Annotated[DataResourceService, Depends(get_data_resource_service)],
+) -> QueryableResourceResponse:
+    """Return one registered resource without connection secrets."""
+    return _queryable_response(_call(lambda: service.get_queryable(resource_id)))
 
 
 @router.get("", response_model=DataResourcePage, summary="Listar recursos registrados")
@@ -502,6 +541,18 @@ def _record_page(listing: RecordListing) -> RecordPage:
         offset=listing.offset,
         total=listing.total,
         pagination_stable=listing.pagination_stable,
+    )
+
+
+def _queryable_response(resource: QueryableResource) -> QueryableResourceResponse:
+    return QueryableResourceResponse(
+        id=resource.id,
+        schema_name=resource.schema_name,
+        object_name=resource.object_name,
+        object_type=resource.object_type,
+        source_name=resource.source_name,
+        is_active=resource.is_active,
+        available=resource.available,
     )
 
 
