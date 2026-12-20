@@ -54,6 +54,15 @@ class GeoserverClient(Protocol):
     def workspace_exists(self, base_url: str, username: str, password: str, workspace: str) -> bool:
         """Return whether the workspace already exists. This call does not create it."""
 
+    def list_datastores(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+    ) -> list[str]:
+        """Return datastore names in one workspace. This call does not change them."""
+
     def get_datastore(
         self,
         base_url: str,
@@ -171,6 +180,24 @@ class HttpxGeoserverClient:
             return False
         self._require_ok(response)
         return True
+
+    def list_datastores(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+    ) -> list[str]:
+        response = self._send(
+            "GET",
+            base_url,
+            f"/rest/workspaces/{workspace}/datastores.json",
+            username,
+            password,
+        )
+        if response.status_code == 404:
+            return []
+        return _named_items(self._json(response), "dataStores", "dataStore")
 
     def get_datastore(
         self,
@@ -466,6 +493,27 @@ def _datastore_fields(payload: object) -> dict[str, str]:
         if key and key.casefold() not in {"passwd", "password"} and value is not None:
             fields[key] = str(value)
     return fields
+
+
+def _named_items(payload: object, group: str, item: str) -> list[str]:
+    if not isinstance(payload, dict):
+        raise GeoserverUnexpected
+    container = payload.get(group)
+    if container in ({}, None, ""):
+        return []
+    if not isinstance(container, dict):
+        raise GeoserverUnexpected
+    rows = container.get(item)
+    if rows is None:
+        return []
+    entries = rows if isinstance(rows, list) else [rows]
+    names: list[str] = []
+    for row in entries:
+        if isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"].strip():
+            names.append(row["name"].strip())
+        elif isinstance(row, str) and row.strip():
+            names.append(row.strip())
+    return names
 
 
 def _feature_type_names(payload: object) -> list[str]:

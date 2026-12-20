@@ -3,6 +3,7 @@
 import re
 
 _REMOTE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,62}$")
+_EXISTING = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,255}$")
 _UNSAFE = re.compile(r"[^A-Za-z0-9_]+")
 
 
@@ -14,6 +15,14 @@ def remote_name(value: str) -> str:
     """Return a GeoServer name or reject an unsafe identifier."""
     text = value.strip()
     if _REMOTE.fullmatch(text) is None:
+        raise PublicationNameRejected
+    return text
+
+
+def existing_name(value: str) -> str:
+    """Return an existing GeoServer name that is safe to place in a REST path."""
+    text = value.strip()
+    if _EXISTING.fullmatch(text) is None:
         raise PublicationNameRejected
     return text
 

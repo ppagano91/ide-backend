@@ -57,6 +57,9 @@ def test_openapi_document_is_generated(client) -> None:
         "/api/v1/publications",
         "/api/v1/publications/targets",
         "/api/v1/publications/targets/{instance_id}/workspaces",
+        "/api/v1/publications/targets/{instance_id}/layers",
+        "/api/v1/publications/targets/{instance_id}/layers/{workspace}/{datastore}/{layer}",
+        "/api/v1/publications/link",
         "/api/v1/publications/{publication_id}",
         "/api/v1/publications/{publication_id}/verify",
         "/api/v1/publications/{publication_id}/services",
@@ -134,6 +137,9 @@ def test_openapi_document_is_generated(client) -> None:
     assert "datastore_password" not in publication_response
     assert "datastore_credential_reference" not in publication_response
     assert document["paths"]["/api/v1/publications"]["post"]["security"]
+    publication_link = document["components"]["schemas"]["PublicationLink"]["properties"]
+    assert "datastore_password" not in publication_link
+    assert document["paths"]["/api/v1/publications/link"]["post"]["security"]
     resource_schema = document["components"]["schemas"]["DataResourceCreate"]["properties"]
     assert set(resource_schema) == {"source_id", "schema_name", "object_name"}
     assert "password" not in resource_schema

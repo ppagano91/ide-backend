@@ -23,9 +23,20 @@ from ide.modules.geoserver.client import (
 from ide.modules.geoserver.destinations import normalize_base_url
 from ide.modules.geoserver.models import DatasetPublication
 from ide.modules.publications.geometry import GeometryInspector, GeometryRejected
-from ide.modules.publications.names import PublicationNameRejected, derived_name, remote_name
+from ide.modules.publications.names import (
+    PublicationNameRejected,
+    derived_name,
+    existing_name,
+    remote_name,
+)
 from ide.modules.publications.repository import PublicationRepository
-from ide.modules.publications.schemas import PublicationCreate, PublicationServices
+from ide.modules.publications.schemas import (
+    LayerInspection,
+    LayerSummary,
+    PublicationCreate,
+    PublicationLink,
+    PublicationServices,
+)
 from ide.modules.states import (
     AvailabilityStatus,
     DatasetStatus,
@@ -65,6 +76,134 @@ class PublicationService:
 
     def list_targets(self) -> list[object]:
         return list(self._repository.list_targets())
+
+    def list_layers(self, instance_id: int, workspace_name: str) -> list[LayerSummary]:
+        instance = self._active_instance(instance_id)
+        workspace = self._existing_name(workspace_name)
+        base_url, username, password = self._geoserver_auth(instance)
+        self._require_workspace(base_url, username, password, workspace)
+        try:
+            stores = self._client.list_datastores(base_url, username, password, workspace)
+            layers: list[LayerSummary] = []
+            for datastore in stores:
+                safe_store = self._listed_name(datastore)
+                if safe_store is None:
+                    continue
+                for layer in self._client.list_feature_types(
+                    base_url,
+                    username,
+                    password,
+                    workspace,
+                    safe_store,
+                ):
+                    safe_layer = self._listed_name(layer)
+                    if safe_layer is None:
+                        continue
+                    layers.append(
+                        LayerSummary(
+                            workspace_name=workspace,
+                            datastore_name=safe_store,
+                            layer_name=safe_layer,
+                        )
+                    )
+        except (
+            GeoserverAuthFailed,
+            GeoserverRedirect,
+            GeoserverTimeout,
+            GeoserverUnavailable,
+            GeoserverUnexpected,
+        ) as exc:
+            raise self._remote_error(exc) from exc
+        return layers
+
+    def inspect_layer(
+        self,
+        dataset_id: int,
+        instance_id: int,
+        workspace_name: str,
+        datastore_name: str,
+        layer_name: str,
+    ) -> LayerInspection:
+        dataset = self._repository.get_dataset(dataset_id)
+        if dataset is None:
+            raise PublicationRejected("not_found")
+        self._eligible(dataset)
+        return self._validated_layer(
+            dataset,
+            instance_id,
+            workspace_name,
+            datastore_name,
+            layer_name,
+        )
+
+    def link(self, payload: PublicationLink) -> DatasetPublication:
+        dataset = self._repository.get_dataset(payload.dataset_id)
+        if dataset is None:
+            raise PublicationRejected("not_found")
+        self._eligible(dataset)
+        existing = self._repository.list_for_dataset(dataset.id)
+        current = existing[0] if existing else None
+        workspace = self._existing_name(payload.workspace_name)
+        datastore = self._existing_name(payload.datastore_name)
+        layer = self._existing_name(payload.layer_name)
+        if current is not None and current.validation_status == ValidationStatus.VALID.value:
+            if (
+                current.geoserver_id == payload.geoserver_id
+                and current.workspace_name == workspace
+                and current.datastore_name == datastore
+                and current.layer_name == layer
+            ):
+                return current
+            raise PublicationRejected("publication_exists")
+        inspection = self._validated_layer(
+            dataset,
+            payload.geoserver_id,
+            payload.workspace_name,
+            payload.datastore_name,
+            payload.layer_name,
+        )
+        owner = self._repository.find_layer(
+            payload.geoserver_id,
+            inspection.workspace_name,
+            inspection.layer_name,
+        )
+        if owner is not None and owner.dataset_id != dataset.id:
+            raise PublicationRejected("layer_conflict")
+        geometry = self._inspect(dataset)
+        publication = current or DatasetPublication(
+            dataset_id=dataset.id,
+            geoserver_id=payload.geoserver_id,
+            workspace_name=inspection.workspace_name,
+            layer_name=inspection.layer_name,
+            is_active=False,
+            validation_status=ValidationStatus.PENDING.value,
+        )
+        publication.geoserver_id = payload.geoserver_id
+        publication.workspace_name = inspection.workspace_name
+        publication.layer_name = inspection.layer_name
+        publication.datastore_name = inspection.datastore_name
+        publication.feature_type_name = inspection.layer_name
+        publication.native_name = inspection.native_name
+        publication.geometry_column = geometry.column_name
+        publication.geometry_type = geometry.geometry_type
+        publication.native_srid = geometry.srid
+        publication.datastore_database = inspection.database_name
+        publication.datastore_schema = inspection.schema_name
+        publication.datastore_host = inspection.host
+        publication.datastore_port = inspection.port
+        publication.datastore_username = inspection.username
+        publication.datastore_managed = False
+        publication.layer_managed = False
+        publication.datastore_credential_reference = None
+        now = datetime.now(UTC)
+        publication.validation_status = ValidationStatus.VALID.value
+        publication.is_active = True
+        publication.last_checked_at = now
+        publication.last_verified_at = now
+        publication.last_error_code = None
+        if publication.id is None:
+            return self._repository.add(publication)
+        return self._repository.save(publication)
 
     def list_workspaces(self, instance_id: int) -> list[str]:
         instance = self._active_instance(instance_id)
@@ -473,9 +612,10 @@ class PublicationService:
             raise self._remote_error(exc) from exc
         if current is None:
             raise PublicationRejected("layer_missing")
-        expected = f"EPSG:{publication.native_srid}"
-        if current.get("srs") and current["srs"] != expected:
-            raise PublicationRejected("srid_invalid")
+        if current.get("srs"):
+            code = _srs_code(current["srs"])
+            if code != publication.native_srid:
+                raise PublicationRejected("srid_invalid")
 
     def _compensate(
         self,
@@ -583,11 +723,96 @@ class PublicationService:
         except DestinationNotAllowed as exc:
             raise PublicationRejected("destination_not_allowed") from exc
 
+    def _validated_layer(
+        self,
+        dataset: object,
+        instance_id: int,
+        workspace_name: str,
+        datastore_name: str,
+        layer_name: str,
+    ) -> LayerInspection:
+        instance = self._active_instance(instance_id)
+        workspace = self._existing_name(workspace_name)
+        datastore = self._existing_name(datastore_name)
+        layer = self._existing_name(layer_name)
+        geometry = self._inspect(dataset)
+        base_url, username, password = self._geoserver_auth(instance)
+        self._require_workspace(base_url, username, password, workspace)
+        try:
+            store = self._client.get_datastore(base_url, username, password, workspace, datastore)
+            feature = self._client.get_feature_type(
+                base_url,
+                username,
+                password,
+                workspace,
+                datastore,
+                layer,
+            )
+        except (
+            GeoserverAuthFailed,
+            GeoserverRedirect,
+            GeoserverTimeout,
+            GeoserverUnavailable,
+            GeoserverUnexpected,
+        ) as exc:
+            raise self._remote_error(exc) from exc
+        if store is None or feature is None:
+            raise PublicationRejected("layer_missing")
+        dbtype = (store.get("dbtype") or "").casefold()
+        if dbtype != "postgis":
+            raise PublicationRejected("layer_not_postgis")
+        database = store.get("database") or ""
+        schema = store.get("schema") or ""
+        resource = dataset.resource
+        source = resource.source
+        native = feature.get("nativeName") or ""
+        if schema == "" or native == "":
+            raise PublicationRejected("layer_origin_mismatch")
+        if len(native) > 64 or len(schema) > 64:
+            raise PublicationRejected("layer_origin_mismatch")
+        if (
+            database != source.database_name
+            or schema != resource.schema_name
+            or native != resource.object_name
+        ):
+            raise PublicationRejected("layer_origin_mismatch")
+        srid = _srs_code(feature.get("srs") or "")
+        if srid is None or srid != geometry.srid:
+            raise PublicationRejected("srid_mismatch")
+        owner = self._repository.find_layer(instance.id, workspace, layer)
+        if owner is not None and owner.dataset_id != dataset.id:
+            raise PublicationRejected("layer_conflict")
+        return LayerInspection(
+            workspace_name=workspace,
+            datastore_name=datastore,
+            layer_name=layer,
+            native_name=native,
+            srid=srid,
+            database_name=database,
+            schema_name=schema,
+            dbtype="postgis",
+            host=store.get("host") or None,
+            port=_store_port(store.get("port") or ""),
+            username=store.get("user") or None,
+        )
+
     def _name(self, value: str) -> str:
         try:
             return remote_name(value)
         except PublicationNameRejected as exc:
             raise PublicationRejected("publication_name_invalid") from exc
+
+    def _existing_name(self, value: str) -> str:
+        try:
+            return existing_name(value)
+        except PublicationNameRejected as exc:
+            raise PublicationRejected("publication_name_invalid") from exc
+
+    def _listed_name(self, value: str) -> str | None:
+        try:
+            return existing_name(value)
+        except PublicationNameRejected:
+            return None
 
     def _store_password(self, password: str, previous: str | None) -> str:
         try:
@@ -618,6 +843,23 @@ class PublicationService:
         if isinstance(exc, GeoserverUnavailable):
             return PublicationRejected("geoserver_unavailable")
         return PublicationRejected("geoserver_unexpected")
+
+
+def _store_port(value: str) -> int | None:
+    if value.isdigit():
+        port = int(value)
+        return port if 1 <= port <= 65535 else None
+    return None
+
+
+def _srs_code(value: str) -> int | None:
+    text = value.strip()
+    if text.upper().startswith("EPSG:"):
+        text = text.split(":", 1)[1]
+    if text.isdigit():
+        code = int(text)
+        return code if code > 0 else None
+    return None
 
 
 def _datastore_matches(current: dict[str, str], expected: dict[str, str]) -> bool:

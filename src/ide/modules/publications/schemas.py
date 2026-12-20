@@ -6,10 +6,30 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 RemoteName = Annotated[str, Field(min_length=1, max_length=63)]
+ExistingName = Annotated[str, Field(min_length=1, max_length=256)]
 Host = Annotated[str, Field(min_length=1, max_length=256)]
 Port = Annotated[int, Field(ge=1, le=65535)]
 Text = Annotated[str, Field(min_length=1, max_length=256)]
 Password = Annotated[SecretStr, Field(min_length=1, max_length=1024)]
+
+
+class PublicationLink(BaseModel):
+    """Link one existing GeoServer layer. This request does not change GeoServer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: int = Field(ge=1)
+    geoserver_id: int = Field(ge=1)
+    workspace_name: ExistingName
+    datastore_name: ExistingName
+    layer_name: ExistingName
+
+    @field_validator("workspace_name", "datastore_name", "layer_name", mode="before")
+    @classmethod
+    def strip_text(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
 
 class PublicationCreate(BaseModel):
@@ -102,6 +122,36 @@ class PublicationPage(BaseModel):
     """Publications of one dataset."""
 
     items: list[PublicationResponse]
+
+
+class LayerSummary(BaseModel):
+    """One existing feature type. Credentials are omitted."""
+
+    workspace_name: str
+    datastore_name: str
+    layer_name: str
+
+
+class LayerPage(BaseModel):
+    """Existing vector layers of one workspace."""
+
+    items: list[LayerSummary]
+
+
+class LayerInspection(BaseModel):
+    """Validated configuration of an existing layer. No remote resource is changed."""
+
+    workspace_name: str
+    datastore_name: str
+    layer_name: str
+    native_name: str
+    srid: int
+    database_name: str
+    schema_name: str
+    dbtype: str
+    host: str | None = None
+    port: int | None = None
+    username: str | None = None
 
 
 class PublicationServices(BaseModel):

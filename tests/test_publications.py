@@ -146,6 +146,13 @@ class FakePublisher:
         self._ready()
         return workspace in self.workspaces
 
+    def list_datastores(self, base_url, username, password, workspace):
+        del base_url, username, password
+        self._ready()
+        return sorted(
+            {store for item_workspace, store in self.datastores if item_workspace == workspace}
+        )
+
     def get_datastore(self, base_url, username, password, workspace, datastore):
         del base_url, username, password
         self._ready()
@@ -497,3 +504,167 @@ def test_unavailable_instance_and_destination(api) -> None:
     publisher.down = True
     down = client.get("/api/v1/publications/targets/2/workspaces", headers=headers)
     assert down.status_code == 422
+
+
+def _seed_external_layer(publisher: FakePublisher, **overrides: object) -> None:
+    store = {
+        "host": "198.51.100.8",
+        "port": "5432",
+        "database": "geo",
+        "schema": "catastro",
+        "user": "externo",
+        "dbtype": "postgis",
+    }
+    layer = {
+        "name": "manzanas_ext",
+        "nativeName": "ct_manzanas",
+        "srs": "EPSG:97433",
+    }
+    store.update(overrides.get("store", {}))  # type: ignore[arg-type]
+    layer.update(overrides.get("layer", {}))  # type: ignore[arg-type]
+    publisher.datastores[("ide", "externo")] = store
+    publisher.layers[("ide", "externo", "manzanas_ext")] = layer
+
+
+def _link_body(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "dataset_id": 4,
+        "geoserver_id": 2,
+        "workspace_name": "ide",
+        "datastore_name": "externo",
+        "layer_name": "manzanas_ext",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_link_existing_layer_without_changing_geoserver(api) -> None:
+    client, repository, publisher, _geometry = api
+    headers = _auth()
+    _seed_external_layer(publisher)
+    listed = client.get(
+        "/api/v1/publications/targets/2/layers?workspace=ide",
+        headers=headers,
+    )
+    assert listed.status_code == 200
+    assert listed.json()["items"] == [
+        {
+            "workspace_name": "ide",
+            "datastore_name": "externo",
+            "layer_name": "manzanas_ext",
+        }
+    ]
+    inspected = client.get(
+        "/api/v1/publications/targets/2/layers/ide/externo/manzanas_ext?dataset_id=4",
+        headers=headers,
+    )
+    assert inspected.status_code == 200
+    assert inspected.json()["native_name"] == "ct_manzanas"
+    assert inspected.json()["srid"] == 97433
+    assert inspected.json()["dbtype"] == "postgis"
+    linked = client.post("/api/v1/publications/link", json=_link_body(), headers=headers)
+    assert linked.status_code == 201
+    body = linked.json()
+    assert body["validation_status"] == "VALID"
+    assert body["layer_name"] == "manzanas_ext"
+    assert body["native_name"] == "ct_manzanas"
+    assert body["datastore_managed"] is False
+    assert body["layer_managed"] is False
+    assert "datastore_password" not in body
+    assert "datastore_credential_reference" not in body
+    stored = repository.publications[body["id"]]
+    assert stored.datastore_credential_reference is None
+    assert publisher.created_stores == 0
+    assert publisher.created_layers == 0
+    assert publisher.deleted_stores == 0
+    assert publisher.deleted_layers == 0
+    again = client.post("/api/v1/publications/link", json=_link_body(), headers=headers)
+    assert again.status_code == 201
+    assert again.json()["id"] == body["id"]
+    services = client.get(f"/api/v1/publications/{body['id']}/services", headers=headers)
+    assert services.status_code == 200
+    assert services.json()["qualified_name"] == "ide:manzanas_ext"
+
+
+def test_link_rejects_conflicts_origin_srid_and_ineligible_datasets(api) -> None:
+    client, repository, publisher, _geometry = api
+    headers = _auth()
+    _seed_external_layer(publisher)
+    publisher.datastores[("ide", "externo")]["dbtype"] = "shapefile"
+    not_postgis = client.post("/api/v1/publications/link", json=_link_body(), headers=headers)
+    assert not_postgis.status_code == 422
+    assert not_postgis.json()["error"]["code"] == "layer_not_postgis"
+    publisher.datastores[("ide", "externo")]["dbtype"] = "postgis"
+    publisher.layers[("ide", "externo", "manzanas_ext")]["nativeName"] = "otra_tabla"
+    origin = client.post("/api/v1/publications/link", json=_link_body(), headers=headers)
+    assert origin.json()["error"]["code"] == "layer_origin_mismatch"
+    publisher.layers[("ide", "externo", "manzanas_ext")]["nativeName"] = "ct_manzanas"
+    publisher.layers[("ide", "externo", "manzanas_ext")]["srs"] = "EPSG:4326"
+    srid = client.post("/api/v1/publications/link", json=_link_body(), headers=headers)
+    assert srid.json()["error"]["code"] == "srid_mismatch"
+    publisher.layers[("ide", "externo", "manzanas_ext")]["srs"] = "EPSG:97433"
+    repository.datasets[4].visibility = "PRIVATE"
+    private = client.post("/api/v1/publications/link", json=_link_body(), headers=headers)
+    assert private.json()["error"]["code"] == "dataset_private"
+    repository.datasets[4].visibility = "PUBLIC"
+    repository.datasets[4].status = "INACTIVE"
+    inactive = client.post("/api/v1/publications/link", json=_link_body(), headers=headers)
+    assert inactive.json()["error"]["code"] == "dataset_inactive"
+    repository.datasets[4].status = "ACTIVE"
+    linked = client.post("/api/v1/publications/link", json=_link_body(), headers=headers)
+    assert linked.status_code == 201
+    other = _dataset()
+    other.id = 5
+    other.code = "otro"
+    other.resource.source.credential_reference = repository.datasets[
+        4
+    ].resource.source.credential_reference
+    repository.datasets[5] = other
+    conflict = client.post(
+        "/api/v1/publications/link",
+        json=_link_body(dataset_id=5),
+        headers=headers,
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "layer_conflict"
+    publisher.layers[("ide", "externo", "otra_capa")] = {
+        "name": "otra_capa",
+        "nativeName": "ct_manzanas",
+        "srs": "EPSG:97433",
+    }
+    exists = client.post(
+        "/api/v1/publications/link",
+        json=_link_body(layer_name="otra_capa"),
+        headers=headers,
+    )
+    assert exists.status_code == 409
+    assert exists.json()["error"]["code"] == "publication_exists"
+    assert publisher.created_stores == 0
+    assert publisher.created_layers == 0
+    assert publisher.deleted_layers == 0
+    assert publisher.deleted_stores == 0
+
+
+def test_link_requires_permission_and_maps_rest_failures(api) -> None:
+    client, _repository, publisher, _geometry = api
+    _seed_external_layer(publisher)
+    anonymous = client.post("/api/v1/publications/link", json=_link_body())
+    assert anonymous.status_code == 401
+    forbidden = client.post(
+        "/api/v1/publications/link",
+        json=_link_body(),
+        headers=_auth([]),
+    )
+    assert forbidden.status_code == 403
+    publisher.down = True
+    failed = client.get(
+        "/api/v1/publications/targets/2/layers?workspace=ide",
+        headers=_auth(),
+    )
+    assert failed.status_code == 422
+    assert failed.json()["error"]["code"] == "geoserver_unavailable"
+    linked = client.post("/api/v1/publications/link", json=_link_body(), headers=_auth())
+    assert linked.status_code == 422
+    assert linked.json()["error"]["code"] == "geoserver_unavailable"
+    assert publisher.created_layers == 0
+    assert publisher.deleted_layers == 0

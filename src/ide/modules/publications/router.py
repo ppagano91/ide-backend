@@ -18,7 +18,10 @@ from ide.modules.geoserver.client import HttpxGeoserverClient
 from ide.modules.publications.geometry import CatalogGeometryInspector
 from ide.modules.publications.repository import PublicationRepository
 from ide.modules.publications.schemas import (
+    LayerInspection,
+    LayerPage,
     PublicationCreate,
+    PublicationLink,
     PublicationPage,
     PublicationResponse,
     PublicationServices,
@@ -67,6 +70,17 @@ _ERRORS = {
     ),
     "layer_conflict": (409, "layer_conflict", "The layer name is already used."),
     "layer_missing": (422, "layer_missing", "The published layer is not available."),
+    "layer_not_postgis": (
+        422,
+        "layer_not_postgis",
+        "The layer is not a PostGIS feature type.",
+    ),
+    "layer_origin_mismatch": (
+        422,
+        "layer_origin_mismatch",
+        "The layer does not match the registered resource.",
+    ),
+    "srid_mismatch": (422, "srid_mismatch", "The layer SRID does not match the resource."),
     "publication_not_ready": (409, "publication_not_ready", "The publication is not complete."),
     "publication_failed": (422, "publication_failed", "The publication did not complete."),
     "compensation_failed": (
@@ -168,6 +182,57 @@ def list_publication_workspaces(
 ) -> WorkspacePage:
     """Return existing workspaces. This route does not create them."""
     return WorkspacePage(items=_call(lambda: service.list_workspaces(instance_id)))
+
+
+@router.get(
+    "/targets/{instance_id}/layers",
+    response_model=LayerPage,
+    summary="Capas existentes",
+)
+def list_existing_layers(
+    instance_id: Annotated[int, Path(ge=1)],
+    workspace: Annotated[str, Query(min_length=1, max_length=256)],
+    _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
+    service: Annotated[PublicationService, Depends(get_publication_service)],
+) -> LayerPage:
+    """Return existing vector layers. This route does not change GeoServer."""
+    return LayerPage(items=_call(lambda: service.list_layers(instance_id, workspace)))
+
+
+@router.get(
+    "/targets/{instance_id}/layers/{workspace}/{datastore}/{layer}",
+    response_model=LayerInspection,
+    summary="Validar capa existente",
+)
+def inspect_existing_layer(
+    instance_id: Annotated[int, Path(ge=1)],
+    workspace: Annotated[str, Path(min_length=1, max_length=256)],
+    datastore: Annotated[str, Path(min_length=1, max_length=256)],
+    layer: Annotated[str, Path(min_length=1, max_length=256)],
+    dataset_id: Annotated[int, Query(ge=1)],
+    _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
+    service: Annotated[PublicationService, Depends(get_publication_service)],
+) -> LayerInspection:
+    """Validate one existing layer against the dataset resource."""
+    return _call(
+        lambda: service.inspect_layer(dataset_id, instance_id, workspace, datastore, layer)
+    )
+
+
+@router.post(
+    "/link",
+    response_model=PublicationResponse,
+    status_code=201,
+    summary="Vincular capa existente",
+)
+def link_publication(
+    payload: PublicationLink,
+    _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
+    service: Annotated[PublicationService, Depends(get_publication_service)],
+) -> PublicationResponse:
+    """Record a link to an existing layer without changing GeoServer."""
+    publication = _call(lambda: service.link(payload))
+    return PublicationResponse.model_validate(publication)
 
 
 @router.get("", response_model=PublicationPage, summary="Publicaciones de un dataset")
