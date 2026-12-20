@@ -87,6 +87,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ),
             },
             {
+                "name": "geoserver",
+                "description": (
+                    "Instancias GeoServer registradas en el catálogo interno. "
+                    "Requiere el permiso geoserver:manage. "
+                    "Esta fase no publica capas."
+                ),
+            },
+            {
                 "name": "auth",
                 "description": (
                     "Identidad derivada de un access token o de una cookie de sesión HttpOnly. "

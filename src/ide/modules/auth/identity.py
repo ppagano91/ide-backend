@@ -17,6 +17,7 @@ class Permission(StrEnum):
     DATASETS_MANAGE = "datasets:manage"
     USERS_MANAGE = "users:manage"
     PROFILES_MANAGE = "profiles:manage"
+    GEOSERVER_MANAGE = "geoserver:manage"
 
 
 ADMIN_PERMISSIONS = frozenset({Permission.USERS_MANAGE, Permission.PROFILES_MANAGE})

@@ -56,6 +56,8 @@ class Settings(BaseSettings):
     oidc_roles_claim: str = "realm_access.roles"
     auth_permission_roles: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     data_source_allowed_targets: tuple[str, ...] = ()
+    geoserver_allowed_targets: tuple[str, ...] = ()
+    geoserver_http_timeout_seconds: float = Field(default=5.0, ge=0.5, le=30)
     data_source_connect_timeout_seconds: int = Field(default=5, ge=1, le=30)
     data_source_sslmode: DataSourceSslMode = "require"
     secret_master_key: SecretStr | None = None
@@ -196,15 +198,12 @@ class Settings(BaseSettings):
     @field_validator("data_source_allowed_targets", mode="before")
     @classmethod
     def allowed_data_source_targets(cls, value: object) -> tuple[str, ...]:
-        entries = _string_items(value)
-        try:
-            parsed = parse_allowed_targets(entries)
-        except ValueError as exc:
-            raise ValueError("IDE_DATA_SOURCE_ALLOWED_TARGETS has an invalid target.") from exc
-        return tuple(
-            f"{address}:{port}" if ":" not in address else f"[{address}]:{port}"
-            for address, port in sorted(parsed)
-        )
+        return _canonical_targets(value, "IDE_DATA_SOURCE_ALLOWED_TARGETS")
+
+    @field_validator("geoserver_allowed_targets", mode="before")
+    @classmethod
+    def allowed_geoserver_targets(cls, value: object) -> tuple[str, ...]:
+        return _canonical_targets(value, "IDE_GEOSERVER_ALLOWED_TARGETS")
 
     @field_validator("oidc_client_id", mode="before")
     @classmethod
@@ -383,6 +382,18 @@ def _browser_origin(value: str) -> str:
         host = f"[{host}]"
     port = f":{parsed.port}" if parsed.port is not None else ""
     return f"{scheme}://{host}{port}"
+
+
+def _canonical_targets(value: object, setting: str) -> tuple[str, ...]:
+    entries = _string_items(value)
+    try:
+        parsed = parse_allowed_targets(entries)
+    except ValueError as exc:
+        raise ValueError(f"{setting} has an invalid target.") from exc
+    return tuple(
+        f"{address}:{port}" if ":" not in address else f"[{address}]:{port}"
+        for address, port in sorted(parsed)
+    )
 
 
 def _string_items(value: object) -> tuple[str, ...]:

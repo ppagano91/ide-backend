@@ -48,6 +48,12 @@ def test_openapi_document_is_generated(client) -> None:
         "/api/v1/profiles/{profile_id}",
         "/api/v1/profiles/{profile_id}/permissions/{permission_code}",
         "/api/v1/permissions",
+        "/api/v1/geoserver/instances",
+        "/api/v1/geoserver/instances/{instance_id}",
+        "/api/v1/geoserver/instances/{instance_id}/status",
+        "/api/v1/geoserver/instances/{instance_id}/verify",
+        "/api/v1/geoserver/instances/{instance_id}/credential",
+        "/api/v1/geoserver/instances/{instance_id}/workspaces",
     }
     health = document["paths"]["/health"]["get"]
     identity = document["paths"]["/api/v1/auth/me"]["get"]
@@ -107,6 +113,15 @@ def test_openapi_document_is_generated(client) -> None:
     assert "password" not in update_schema
     response_schema = document["components"]["schemas"]["DataSourceResponse"]["properties"]
     assert "password" not in response_schema
+    geoserver_create = document["components"]["schemas"]["GeoserverCreate"]["properties"]
+    assert "password" in geoserver_create
+    geoserver_response = document["components"]["schemas"]["GeoserverResponse"]["properties"]
+    assert "password" not in geoserver_response
+    assert "credential_reference" not in geoserver_response
+    assert document["paths"]["/api/v1/geoserver/instances"]["get"]["security"]
+    assert document["paths"]["/api/v1/geoserver/instances/{instance_id}/workspaces"]["get"][
+        "security"
+    ]
     resource_schema = document["components"]["schemas"]["DataResourceCreate"]["properties"]
     assert set(resource_schema) == {"source_id", "schema_name", "object_name"}
     assert "password" not in resource_schema

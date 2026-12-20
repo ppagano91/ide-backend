@@ -93,6 +93,7 @@ def test_initial_revision_exists() -> None:
         "0003_source_schemas.py",
         "0004_auth_sessions.py",
         "0005_access_control.py",
+        "0006_geoserver_instances.py",
     ]
 
 
