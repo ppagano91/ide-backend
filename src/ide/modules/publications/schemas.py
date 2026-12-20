@@ -1,0 +1,114 @@
+"""Request and response models for dataset publication."""
+
+from datetime import datetime
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+
+RemoteName = Annotated[str, Field(min_length=1, max_length=63)]
+Host = Annotated[str, Field(min_length=1, max_length=256)]
+Port = Annotated[int, Field(ge=1, le=65535)]
+Text = Annotated[str, Field(min_length=1, max_length=256)]
+Password = Annotated[SecretStr, Field(min_length=1, max_length=1024)]
+
+
+class PublicationCreate(BaseModel):
+    """Start one publication. The datastore password is never returned."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: int = Field(ge=1)
+    geoserver_id: int = Field(ge=1)
+    workspace_name: RemoteName
+    datastore_name: RemoteName | None = None
+    layer_name: RemoteName | None = None
+    datastore_host: Host
+    datastore_port: Port
+    datastore_database: Text
+    datastore_schema: Text
+    datastore_username: Text
+    datastore_password: Password
+
+    @field_validator(
+        "workspace_name",
+        "datastore_name",
+        "layer_name",
+        "datastore_host",
+        "datastore_database",
+        "datastore_schema",
+        "datastore_username",
+        mode="before",
+    )
+    @classmethod
+    def strip_text(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+class PublicationTarget(BaseModel):
+    """An active and verified GeoServer instance that can receive a layer."""
+
+    id: int
+    name: str
+    base_url: str
+
+
+class PublicationTargetPage(BaseModel):
+    """Publication destinations. Credentials are omitted."""
+
+    items: list[PublicationTarget]
+
+
+class WorkspacePage(BaseModel):
+    """Existing workspace names."""
+
+    items: list[str]
+
+
+class PublicationResponse(BaseModel):
+    """Publication state without datastore credentials."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    dataset_id: int
+    geoserver_id: int
+    workspace_name: str
+    datastore_name: str | None
+    layer_name: str
+    feature_type_name: str | None
+    native_name: str | None
+    geometry_column: str | None
+    geometry_type: str | None
+    native_srid: int | None
+    datastore_host: str | None
+    datastore_port: int | None
+    datastore_database: str | None
+    datastore_schema: str | None
+    datastore_username: str | None
+    datastore_managed: bool
+    layer_managed: bool
+    is_active: bool
+    validation_status: str
+    last_checked_at: datetime | None
+    last_verified_at: datetime | None
+    last_error_code: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class PublicationPage(BaseModel):
+    """Publications of one dataset."""
+
+    items: list[PublicationResponse]
+
+
+class PublicationServices(BaseModel):
+    """WMS and WFS references. Administrative credentials are not included."""
+
+    qualified_name: str
+    wms_url: str
+    wfs_url: str
+    wms_available: bool
+    wfs_available: bool

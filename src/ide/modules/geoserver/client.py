@@ -43,13 +43,101 @@ class GeoserverProbe:
 
 
 class GeoserverClient(Protocol):
-    """Read-only GeoServer REST operations."""
+    """GeoServer REST operations used by instance checks and publication."""
 
     def probe(self, base_url: str, username: str, password: str) -> GeoserverProbe:
         """Check reachability and authentication."""
 
     def list_workspaces(self, base_url: str, username: str, password: str) -> list[str]:
         """Return workspace names. This call does not create or change them."""
+
+    def workspace_exists(self, base_url: str, username: str, password: str, workspace: str) -> bool:
+        """Return whether the workspace already exists. This call does not create it."""
+
+    def get_datastore(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        datastore: str,
+    ) -> dict[str, str] | None:
+        """Return non-secret datastore connection fields, or none when absent."""
+
+    def create_datastore(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        datastore: str,
+        connection: dict[str, str],
+    ) -> None:
+        """Create one PostGIS datastore. The password stays in the request body."""
+
+    def list_feature_types(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        datastore: str,
+    ) -> list[str]:
+        """Return feature type names in one datastore."""
+
+    def get_feature_type(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        datastore: str,
+        feature_type: str,
+    ) -> dict[str, str] | None:
+        """Return a published feature type, or none when it is absent."""
+
+    def create_feature_type(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        datastore: str,
+        feature_type: str,
+        native_name: str,
+        srs: str,
+    ) -> None:
+        """Publish one feature type. This call does not overwrite an existing layer."""
+
+    def delete_feature_type(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        datastore: str,
+        feature_type: str,
+    ) -> None:
+        """Remove a feature type created by the current publication attempt."""
+
+    def delete_datastore(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        datastore: str,
+    ) -> None:
+        """Remove an empty datastore created by the current publication attempt."""
+
+    def service_lists_layer(
+        self,
+        base_url: str,
+        workspace: str,
+        layer: str,
+        service: str,
+    ) -> bool:
+        """Return whether an unauthenticated GetCapabilities lists the layer."""
 
 
 class HttpxGeoserverClient:
@@ -71,26 +159,205 @@ class HttpxGeoserverClient:
         payload = self._get(base_url, "/rest/workspaces.json", username, password)
         return _workspace_names(payload)
 
+    def workspace_exists(self, base_url: str, username: str, password: str, workspace: str) -> bool:
+        response = self._send(
+            "GET",
+            base_url,
+            f"/rest/workspaces/{workspace}.json",
+            username,
+            password,
+        )
+        if response.status_code == 404:
+            return False
+        self._require_ok(response)
+        return True
+
+    def get_datastore(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        datastore: str,
+    ) -> dict[str, str] | None:
+        response = self._send(
+            "GET",
+            base_url,
+            f"/rest/workspaces/{workspace}/datastores/{datastore}.json",
+            username,
+            password,
+        )
+        if response.status_code == 404:
+            return None
+        payload = self._json(response)
+        return _datastore_fields(payload)
+
+    def create_datastore(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        datastore: str,
+        connection: dict[str, str],
+    ) -> None:
+        body = {
+            "dataStore": {
+                "name": datastore,
+                "connectionParameters": {
+                    "entry": [{"@key": key, "$": value} for key, value in connection.items()]
+                },
+            }
+        }
+        response = self._send(
+            "POST",
+            base_url,
+            f"/rest/workspaces/{workspace}/datastores",
+            username,
+            password,
+            json_body=body,
+        )
+        if response.status_code not in {200, 201}:
+            self._require_ok(response)
+
+    def list_feature_types(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        datastore: str,
+    ) -> list[str]:
+        response = self._send(
+            "GET",
+            base_url,
+            f"/rest/workspaces/{workspace}/datastores/{datastore}/featuretypes.json",
+            username,
+            password,
+        )
+        if response.status_code == 404:
+            return []
+        return _feature_type_names(self._json(response))
+
+    def get_feature_type(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        datastore: str,
+        feature_type: str,
+    ) -> dict[str, str] | None:
+        response = self._send(
+            "GET",
+            base_url,
+            (
+                f"/rest/workspaces/{workspace}/datastores/{datastore}"
+                f"/featuretypes/{feature_type}.json"
+            ),
+            username,
+            password,
+        )
+        if response.status_code == 404:
+            return None
+        return _feature_type_fields(self._json(response))
+
+    def create_feature_type(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        datastore: str,
+        feature_type: str,
+        native_name: str,
+        srs: str,
+    ) -> None:
+        body = {
+            "featureType": {
+                "name": feature_type,
+                "nativeName": native_name,
+                "srs": srs,
+                "enabled": True,
+            }
+        }
+        response = self._send(
+            "POST",
+            base_url,
+            f"/rest/workspaces/{workspace}/datastores/{datastore}/featuretypes",
+            username,
+            password,
+            json_body=body,
+        )
+        if response.status_code not in {200, 201}:
+            self._require_ok(response)
+
+    def delete_feature_type(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        datastore: str,
+        feature_type: str,
+    ) -> None:
+        response = self._send(
+            "DELETE",
+            base_url,
+            (
+                f"/rest/workspaces/{workspace}/datastores/{datastore}"
+                f"/featuretypes/{feature_type}?recurse=false"
+            ),
+            username,
+            password,
+        )
+        if response.status_code not in {200, 404}:
+            self._require_ok(response)
+
+    def delete_datastore(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        datastore: str,
+    ) -> None:
+        response = self._send(
+            "DELETE",
+            base_url,
+            f"/rest/workspaces/{workspace}/datastores/{datastore}?recurse=false",
+            username,
+            password,
+        )
+        if response.status_code not in {200, 404}:
+            self._require_ok(response)
+
+    def service_lists_layer(
+        self,
+        base_url: str,
+        workspace: str,
+        layer: str,
+        service: str,
+    ) -> bool:
+        path = f"/{workspace}/ows?service={service}&request=GetCapabilities"
+        response = self._send("GET", base_url, path, None, None, accept="application/xml")
+        if response.status_code != 200:
+            return False
+        qualified = f"{workspace}:{layer}"
+        return qualified in response.text or f"<Name>{layer}</Name>" in response.text
+
     def _get(self, base_url: str, path: str, username: str, password: str) -> object:
-        url = f"{base_url}{path}"
+        response = self._send("GET", base_url, path, username, password)
+        return self._json(response)
+
+    def _json(self, response: httpx.Response) -> object:
+        self._require_ok(response)
         try:
-            with httpx.Client(
-                timeout=self._timeout,
-                follow_redirects=False,
-                verify=True,
-                transport=self._transport,
-            ) as client:
-                response = client.get(
-                    url,
-                    auth=(username, password),
-                    headers={"Accept": "application/json"},
-                )
-        except httpx.TimeoutException as exc:
-            logger.warning("GeoServer request timed out.")
-            raise GeoserverTimeout from exc
-        except httpx.HTTPError as exc:
-            logger.warning("GeoServer request failed.")
-            raise GeoserverUnavailable from exc
+            return response.json()
+        except ValueError as exc:
+            raise GeoserverUnexpected from exc
+
+    def _require_ok(self, response: httpx.Response) -> None:
         if response.is_redirect:
             logger.warning("GeoServer returned a redirect that was not followed.")
             raise GeoserverRedirect
@@ -100,10 +367,43 @@ class HttpxGeoserverClient:
         if response.status_code != 200:
             logger.warning("GeoServer returned HTTP %s.", response.status_code)
             raise GeoserverUnexpected
+
+    def _send(
+        self,
+        method: str,
+        base_url: str,
+        path: str,
+        username: str | None,
+        password: str | None,
+        *,
+        json_body: object | None = None,
+        accept: str = "application/json",
+    ) -> httpx.Response:
+        url = f"{base_url}{path}"
+        auth = None if username is None or password is None else (username, password)
+        headers = {"Accept": accept}
+        if json_body is not None:
+            headers["Content-Type"] = "application/json"
         try:
-            return response.json()
-        except ValueError as exc:
-            raise GeoserverUnexpected from exc
+            with httpx.Client(
+                timeout=self._timeout,
+                follow_redirects=False,
+                verify=True,
+                transport=self._transport,
+            ) as client:
+                return client.request(
+                    method,
+                    url,
+                    auth=auth,
+                    headers=headers,
+                    json=json_body,
+                )
+        except httpx.TimeoutException as exc:
+            logger.warning("GeoServer request timed out.")
+            raise GeoserverTimeout from exc
+        except httpx.HTTPError as exc:
+            logger.warning("GeoServer request failed.")
+            raise GeoserverUnavailable from exc
 
 
 def _version(payload: object) -> str | None:
@@ -141,3 +441,60 @@ def _workspace_names(payload: object) -> list[str]:
         if isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"].strip():
             names.append(row["name"].strip())
     return names
+
+
+def _datastore_fields(payload: object) -> dict[str, str]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("dataStore"), dict):
+        raise GeoserverUnexpected
+    store = payload["dataStore"]
+    fields = {"name": str(store.get("name") or "")}
+    params = store.get("connectionParameters")
+    entries: list[object] = []
+    if isinstance(params, dict):
+        raw = params.get("entry")
+        if isinstance(raw, list):
+            entries = raw
+        elif isinstance(raw, dict):
+            entries = [raw]
+        else:
+            entries = [{"@key": key, "$": value} for key, value in params.items() if key != "entry"]
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        key = str(entry.get("@key") or entry.get("key") or "")
+        value = entry.get("$") if "$" in entry else entry.get("value")
+        if key and key.casefold() not in {"passwd", "password"} and value is not None:
+            fields[key] = str(value)
+    return fields
+
+
+def _feature_type_names(payload: object) -> list[str]:
+    if not isinstance(payload, dict):
+        raise GeoserverUnexpected
+    feature_types = payload.get("featureTypes")
+    if feature_types in ({}, None, ""):
+        return []
+    if not isinstance(feature_types, dict):
+        raise GeoserverUnexpected
+    items = feature_types.get("featureType")
+    if items is None:
+        return []
+    rows = items if isinstance(items, list) else [items]
+    names: list[str] = []
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"].strip():
+            names.append(row["name"].strip())
+        elif isinstance(row, str) and row.strip():
+            names.append(row.strip())
+    return names
+
+
+def _feature_type_fields(payload: object) -> dict[str, str]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("featureType"), dict):
+        raise GeoserverUnexpected
+    feature = payload["featureType"]
+    return {
+        "name": str(feature.get("name") or ""),
+        "nativeName": str(feature.get("nativeName") or ""),
+        "srs": str(feature.get("srs") or ""),
+    }

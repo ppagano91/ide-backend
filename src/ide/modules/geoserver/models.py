@@ -113,6 +113,30 @@ class DatasetPublication(TimestampMixin, Base):
     )
     workspace_name: Mapped[str] = mapped_column(String(256), nullable=False)
     layer_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    datastore_name: Mapped[str | None] = mapped_column(String(256))
+    feature_type_name: Mapped[str | None] = mapped_column(String(256))
+    native_name: Mapped[str | None] = mapped_column(String(64))
+    geometry_column: Mapped[str | None] = mapped_column(String(64))
+    geometry_type: Mapped[str | None] = mapped_column(String(64))
+    native_srid: Mapped[int | None] = mapped_column(BigInteger)
+    datastore_host: Mapped[str | None] = mapped_column(String(256))
+    datastore_port: Mapped[int | None] = mapped_column(BigInteger)
+    datastore_database: Mapped[str | None] = mapped_column(String(256))
+    datastore_schema: Mapped[str | None] = mapped_column(String(64))
+    datastore_username: Mapped[str | None] = mapped_column(String(256))
+    datastore_credential_reference: Mapped[str | None] = mapped_column(Text)
+    datastore_managed: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+    )
+    layer_managed: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+    )
     is_active: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,

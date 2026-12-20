@@ -25,6 +25,7 @@ _PERMISSION_NAMES = {
     Permission.USERS_MANAGE: "Administrar usuarios",
     Permission.PROFILES_MANAGE: "Administrar perfiles",
     Permission.GEOSERVER_MANAGE: "Administrar GeoServer",
+    Permission.PUBLICATIONS_MANAGE: "Publicar datasets",
 }
 
 

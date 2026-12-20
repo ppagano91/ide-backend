@@ -91,7 +91,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "description": (
                     "Instancias GeoServer registradas en el catálogo interno. "
                     "Requiere el permiso geoserver:manage. "
-                    "Esta fase no publica capas."
+                    "Administra instancias. La publicación de capas usa publications:manage."
+                ),
+            },
+            {
+                "name": "publications",
+                "description": (
+                    "Publicación de datasets públicos en GeoServer. "
+                    "Requiere el permiso publications:manage."
                 ),
             },
             {

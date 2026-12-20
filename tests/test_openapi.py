@@ -54,6 +54,12 @@ def test_openapi_document_is_generated(client) -> None:
         "/api/v1/geoserver/instances/{instance_id}/verify",
         "/api/v1/geoserver/instances/{instance_id}/credential",
         "/api/v1/geoserver/instances/{instance_id}/workspaces",
+        "/api/v1/publications",
+        "/api/v1/publications/targets",
+        "/api/v1/publications/targets/{instance_id}/workspaces",
+        "/api/v1/publications/{publication_id}",
+        "/api/v1/publications/{publication_id}/verify",
+        "/api/v1/publications/{publication_id}/services",
     }
     health = document["paths"]["/health"]["get"]
     identity = document["paths"]["/api/v1/auth/me"]["get"]
@@ -122,6 +128,12 @@ def test_openapi_document_is_generated(client) -> None:
     assert document["paths"]["/api/v1/geoserver/instances/{instance_id}/workspaces"]["get"][
         "security"
     ]
+    publication_create = document["components"]["schemas"]["PublicationCreate"]["properties"]
+    assert "datastore_password" in publication_create
+    publication_response = document["components"]["schemas"]["PublicationResponse"]["properties"]
+    assert "datastore_password" not in publication_response
+    assert "datastore_credential_reference" not in publication_response
+    assert document["paths"]["/api/v1/publications"]["post"]["security"]
     resource_schema = document["components"]["schemas"]["DataResourceCreate"]["properties"]
     assert set(resource_schema) == {"source_id", "schema_name", "object_name"}
     assert "password" not in resource_schema

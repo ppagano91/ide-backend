@@ -18,6 +18,7 @@ class Permission(StrEnum):
     USERS_MANAGE = "users:manage"
     PROFILES_MANAGE = "profiles:manage"
     GEOSERVER_MANAGE = "geoserver:manage"
+    PUBLICATIONS_MANAGE = "publications:manage"
 
 
 ADMIN_PERMISSIONS = frozenset({Permission.USERS_MANAGE, Permission.PROFILES_MANAGE})
