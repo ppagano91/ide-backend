@@ -350,6 +350,8 @@ class FakePublisher:
                 return PublicDocument(404, "text/plain", "missing")
             if "text/html" in url and not self.service_doc:
                 return PublicDocument(404, "text/plain", "missing")
+            if "text/html" in url:
+                return PublicDocument(200, "text/html", "<html>docs</html>")
             return PublicDocument(200, "application/json", '{"openapi":"3.0.0"}')
         if url.split("?", 1)[0].endswith("/collections"):
             listed = self.ogc_collections
@@ -382,6 +384,8 @@ class FakePublisher:
                 listed = {f"{workspace}:{name}" for workspace, _, name in self.layers}
             if collection_id not in listed:
                 return PublicDocument(404, "text/plain", "missing")
+            if "text/html" in url:
+                return PublicDocument(200, "text/html", "<html>collection</html>")
             return PublicDocument(200, "application/json", json.dumps({"id": collection_id}))
         return PublicDocument(404, "text/plain", "missing")
 
@@ -1011,6 +1015,14 @@ def test_ogc_services_report_public_availability(api) -> None:
     absent = client.get(f"/api/v1/publications/{publication_id}/services", headers=_auth())
     assert _service(absent.json(), "OGC_API_FEATURES")["status"] == "UNAVAILABLE"
     publisher.ogc_api = True
+    publisher.service_doc = True
+    publisher.openapi = True
+    publisher.public_status["f=text/html"] = 500
+    html_failed = client.get(f"/api/v1/publications/{publication_id}/services", headers=_auth())
+    html_body = _service(html_failed.json(), "OGC_API_FEATURES")
+    assert html_body["documentation_url"] is None
+    assert html_body["openapi_url"].endswith("/openapi?f=application/json")
+    publisher.public_status.clear()
     publisher.public_bodies["/wms?"] = "<html>unexpected</html>"
     unexpected = client.get(f"/api/v1/publications/{publication_id}/services", headers=_auth())
     assert _service(unexpected.json(), "WMS")["status"] == "UNEXPECTED"

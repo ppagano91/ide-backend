@@ -53,6 +53,7 @@ def test_openapi_document_is_generated(client) -> None:
         "/api/v1/geoserver/instances/{instance_id}/status",
         "/api/v1/geoserver/instances/{instance_id}/verify",
         "/api/v1/geoserver/instances/{instance_id}/credential",
+        "/api/v1/geoserver/instances/{instance_id}/access",
         "/api/v1/geoserver/instances/{instance_id}/workspaces",
         "/api/v1/publications",
         "/api/v1/publications/targets",
@@ -129,6 +130,7 @@ def test_openapi_document_is_generated(client) -> None:
     assert "password" not in geoserver_response
     assert "credential_reference" not in geoserver_response
     assert document["paths"]["/api/v1/geoserver/instances"]["get"]["security"]
+    assert document["paths"]["/api/v1/geoserver/instances/{instance_id}/access"]["get"]["security"]
     assert document["paths"]["/api/v1/geoserver/instances/{instance_id}/workspaces"]["get"][
         "security"
     ]

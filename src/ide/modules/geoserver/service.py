@@ -25,7 +25,8 @@ from ide.modules.geoserver.client import (
 from ide.modules.geoserver.destinations import normalize_base_url
 from ide.modules.geoserver.models import GeoserverInstance
 from ide.modules.geoserver.repository import GeoserverRepository
-from ide.modules.geoserver.schemas import GeoserverCreate, GeoserverUpdate
+from ide.modules.geoserver.schemas import GeoserverAccessResponse, GeoserverCreate, GeoserverUpdate
+from ide.modules.publications.ogc import discover_instance_access
 from ide.modules.states import AvailabilityStatus
 
 
@@ -142,6 +143,18 @@ class GeoserverService:
         instance = self.get(instance_id)
         instance.is_active = True
         return self._repository.save(instance)
+
+    def access(self, instance_id: int) -> GeoserverAccessResponse:
+        instance = self.get(instance_id)
+        base_url = self._authorized_url(instance.base_url)
+        found = discover_instance_access(self._client, base_url)
+        return GeoserverAccessResponse(
+            web_url=found["web_url"],
+            ogc_api_status=str(found["ogc_api_status"]),
+            api_url=found["api_url"],
+            documentation_url=found["documentation_url"],
+            openapi_url=found["openapi_url"],
+        )
 
     def list_workspaces(self, instance_id: int) -> list[str]:
         instance = self.get(instance_id)

@@ -99,3 +99,13 @@ class GeoserverWorkspacePage(BaseModel):
     """Workspace names read from GeoServer. Nothing is created."""
 
     items: list[str]
+
+
+class GeoserverAccessResponse(BaseModel):
+    """Verified external links. Administrative credentials are omitted."""
+
+    web_url: str | None = None
+    ogc_api_status: str
+    api_url: str | None = None
+    documentation_url: str | None = None
+    openapi_url: str | None = None

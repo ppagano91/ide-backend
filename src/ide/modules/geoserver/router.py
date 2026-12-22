@@ -15,6 +15,7 @@ from ide.modules.data_sources.secrets import build_secret_store
 from ide.modules.geoserver.client import HttpxGeoserverClient
 from ide.modules.geoserver.repository import GeoserverRepository
 from ide.modules.geoserver.schemas import (
+    GeoserverAccessResponse,
     GeoserverCreate,
     GeoserverCredentialReplace,
     GeoserverPage,
@@ -200,6 +201,20 @@ def replace_geoserver_credential(
         lambda: service.replace_credential(instance_id, payload.password.get_secret_value())
     )
     return GeoserverResponse.model_validate(instance)
+
+
+@router.get(
+    "/{instance_id}/access",
+    response_model=GeoserverAccessResponse,
+    summary="Consultar accesos externos",
+)
+def read_geoserver_access(
+    instance_id: Annotated[int, Path(ge=1)],
+    _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
+    service: Annotated[GeoserverService, Depends(get_geoserver_service)],
+) -> GeoserverAccessResponse:
+    """Return verified public links. This route does not use stored credentials."""
+    return _call(lambda: service.access(instance_id))
 
 
 @router.get(

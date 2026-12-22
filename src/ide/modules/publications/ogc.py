@@ -32,6 +32,20 @@ _JSON = "application/json"
 _XML = "application/xml"
 
 
+def discover_instance_access(client: GeoserverClient, base_url: str) -> dict[str, str | None]:
+    """Return verified public entry points for one GeoServer instance."""
+    ogc = _ogc_landing(client, base_url)
+    return {
+        "web_url": _web_url(client, base_url),
+        "ogc_api_status": None if ogc["status"] is None else str(ogc["status"]),
+        "api_url": None if ogc["api_url"] is None else str(ogc["api_url"]),
+        "documentation_url": (
+            None if ogc["documentation_url"] is None else str(ogc["documentation_url"])
+        ),
+        "openapi_url": None if ogc["openapi_url"] is None else str(ogc["openapi_url"]),
+    }
+
+
 def discover_services(
     client: GeoserverClient,
     base_url: str,
@@ -100,22 +114,26 @@ def _capabilities(
     )
 
 
-def _ogc_api(
-    client: GeoserverClient,
-    base_url: str,
-    workspace: str,
-    layer: str,
-) -> OgcServiceResponse:
+def _ogc_landing(client: GeoserverClient, base_url: str) -> dict[str, str | bool | None]:
     landing_url = f"{base_url}/ogc/features/v1"
+    empty: dict[str, str | bool | None] = {
+        "status": UNAVAILABLE,
+        "api_url": None,
+        "openapi_url": None,
+        "documentation_url": None,
+        "collections_url": None,
+        "conformance_ok": False,
+    }
     document, status = _read(client, landing_url, _JSON)
     if status is not None:
-        return OgcServiceResponse(service="OGC_API_FEATURES", status=status)
+        empty["status"] = status
+        return empty
     assert document is not None
     payload = _json_object(document.text)
     if payload is None:
-        return OgcServiceResponse(
-            service="OGC_API_FEATURES", status=UNEXPECTED, api_url=landing_url
-        )
+        empty["status"] = UNEXPECTED
+        empty["api_url"] = landing_url
+        return empty
     links = _links(payload)
     api_url = _verified_link(client, base_url, landing_url, links, "self", _JSON) or landing_url
     openapi_url = _verified_link(
@@ -125,7 +143,16 @@ def _ogc_api(
         links,
         "service-desc",
         "application/vnd.oai.openapi+json",
-    ) or _verified_link(client, base_url, landing_url, links, "service-desc", _JSON)
+        expect="openapi",
+    ) or _verified_link(
+        client,
+        base_url,
+        landing_url,
+        links,
+        "service-desc",
+        _JSON,
+        expect="openapi",
+    )
     documentation_url = _verified_link(
         client,
         base_url,
@@ -133,12 +160,68 @@ def _ogc_api(
         links,
         "service-doc",
         "text/html",
+        expect="html",
     )
     if documentation_url is not None and documentation_url == openapi_url:
         documentation_url = None
     conformance = _verified_link(client, base_url, landing_url, links, "conformance", _JSON)
     collections_url = _link_href(base_url, landing_url, links, "data", _JSON)
-    if conformance is None or collections_url is None:
+    return {
+        "status": AVAILABLE,
+        "api_url": api_url,
+        "openapi_url": openapi_url,
+        "documentation_url": documentation_url,
+        "collections_url": collections_url,
+        "conformance_ok": conformance is not None,
+    }
+
+
+def _web_url(client: GeoserverClient, base_url: str) -> str | None:
+    candidate = authorize_announced_url(base_url, f"{base_url}/web/", base_url)
+    if candidate is None:
+        return None
+    try:
+        document = client.inspect_public(candidate, "*/*")
+    except (GeoserverTimeout, GeoserverUnavailable, GeoserverUnexpected):
+        return None
+    if document.status_code == 200:
+        return candidate
+    if document.status_code not in {301, 302, 303, 307, 308} or document.location is None:
+        return None
+    if authorize_announced_url(base_url, document.location, candidate) is None:
+        return None
+    return candidate
+
+
+def _ogc_api(
+    client: GeoserverClient,
+    base_url: str,
+    workspace: str,
+    layer: str,
+) -> OgcServiceResponse:
+    landing = _ogc_landing(client, base_url)
+    if landing["status"] != AVAILABLE:
+        return OgcServiceResponse(
+            service="OGC_API_FEATURES",
+            status=str(landing["status"]),
+            api_url=_optional_text(landing["api_url"]),
+            openapi_url=_optional_text(landing["openapi_url"]),
+            documentation_url=_optional_text(landing["documentation_url"]),
+        )
+    api_url = _optional_text(landing["api_url"])
+    openapi_url = _optional_text(landing["openapi_url"])
+    documentation_url = _optional_text(landing["documentation_url"])
+    collections_url = landing["collections_url"]
+    conformance_ok = landing["conformance_ok"]
+    if not conformance_ok or collections_url is None:
+        return OgcServiceResponse(
+            service="OGC_API_FEATURES",
+            status=UNEXPECTED,
+            api_url=api_url,
+            openapi_url=openapi_url,
+            documentation_url=documentation_url,
+        )
+    if not isinstance(collections_url, str):
         return OgcServiceResponse(
             service="OGC_API_FEATURES",
             status=UNEXPECTED,
@@ -200,7 +283,15 @@ def _collection_url(
     collection: dict[str, object],
 ) -> str | None:
     links = _links(collection)
-    html = _verified_link(client, base_url, collections_url, links, "alternate", "text/html")
+    html = _verified_link(
+        client,
+        base_url,
+        collections_url,
+        links,
+        "alternate",
+        "text/html",
+        expect="html",
+    )
     if html is not None:
         return html
     self_url = _verified_link(client, base_url, collections_url, links, "self", _JSON)
@@ -247,6 +338,7 @@ def _verified_link(
     links: list[dict[str, str]],
     rel: str,
     preferred_type: str,
+    expect: str | None = None,
 ) -> str | None:
     href = _link_href(base_url, current_url, links, rel, preferred_type)
     if href is None:
@@ -256,7 +348,22 @@ def _verified_link(
     document, status = _read(client, href, "*/*")
     if status is not None or document is None:
         return None
+    media = document.content_type.lower()
+    if expect == "html" and "text/html" not in media:
+        return None
+    if expect == "openapi" and ("text/html" in media or not _openapi_media(media)):
+        return None
     return href
+
+
+def _openapi_media(media: str) -> bool:
+    return "json" in media or "yaml" in media
+
+
+def _optional_text(value: str | bool | None) -> str | None:
+    if isinstance(value, str):
+        return value
+    return None
 
 
 def _link_href(

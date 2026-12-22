@@ -50,6 +50,7 @@ class PublicDocument:
     status_code: int
     content_type: str
     text: str
+    location: str | None = None
 
 
 class GeoserverClient(Protocol):
@@ -170,6 +171,9 @@ class GeoserverClient(Protocol):
 
     def fetch_public(self, url: str, accept: str) -> PublicDocument:
         """Read one public URL without credentials and without following redirects."""
+
+    def inspect_public(self, url: str, accept: str) -> PublicDocument:
+        """Read one public URL and keep a redirect status without following it."""
 
 
 class HttpxGeoserverClient:
@@ -416,6 +420,13 @@ class HttpxGeoserverClient:
         return qualified in response.text or f"<Name>{layer}</Name>" in response.text
 
     def fetch_public(self, url: str, accept: str) -> PublicDocument:
+        document = self.inspect_public(url, accept)
+        if 300 <= document.status_code < 400:
+            logger.warning("GeoServer returned a redirect that was not followed.")
+            raise GeoserverRedirect
+        return document
+
+    def inspect_public(self, url: str, accept: str) -> PublicDocument:
         parts = urlsplit(url)
         if (
             parts.scheme not in {"http", "https"}
@@ -438,15 +449,14 @@ class HttpxGeoserverClient:
         except httpx.HTTPError as exc:
             logger.warning("GeoServer request failed.")
             raise GeoserverUnavailable from exc
-        if response.is_redirect:
-            logger.warning("GeoServer returned a redirect that was not followed.")
-            raise GeoserverRedirect
         if len(response.content) > 2_000_000:
             raise GeoserverUnexpected
+        location = response.headers.get("location")
         return PublicDocument(
             status_code=response.status_code,
             content_type=response.headers.get("content-type", ""),
             text=response.text,
+            location=location,
         )
 
     def _get(self, base_url: str, path: str, username: str, password: str) -> object:

@@ -1,5 +1,6 @@
 """GeoServer instance administration tests. They do not call a real GeoServer."""
 
+import json
 from collections.abc import Iterator
 from datetime import UTC, datetime
 
@@ -20,6 +21,7 @@ from ide.modules.geoserver.client import (
     GeoserverUnavailable,
     GeoserverUnexpected,
     HttpxGeoserverClient,
+    PublicDocument,
 )
 from ide.modules.geoserver.destinations import normalize_base_url
 from ide.modules.geoserver.models import GeoserverInstance
@@ -70,6 +72,13 @@ class FakeClient:
         self.calls: list[tuple[str, str, str, str]] = []
         self.mode = "ok"
         self.workspaces = ["cadastre", "cite"]
+        self.ogc_api = True
+        self.service_doc = True
+        self.openapi = True
+        self.html_status = 200
+        self.html_type = "text/html"
+        self.web_location = "/geoserver/web/?0"
+        self.foreign_web = False
 
     def probe(self, base_url: str, username: str, password: str) -> GeoserverProbe:
         self.calls.append(("probe", base_url, username, password))
@@ -80,6 +89,63 @@ class FakeClient:
         self.calls.append(("workspaces", base_url, username, password))
         self._maybe_fail()
         return list(self.workspaces)
+
+    def fetch_public(self, url: str, accept: str) -> PublicDocument:
+        document = self.inspect_public(url, accept)
+        if 300 <= document.status_code < 400:
+            raise GeoserverRedirect
+        return document
+
+    def inspect_public(self, url: str, accept: str) -> PublicDocument:
+        del accept
+        if url.rstrip("/").endswith("/web"):
+            location = (
+                "http://169.254.169.254/"
+                if self.foreign_web
+                else f"http://203.0.113.20:8080{self.web_location}"
+            )
+            return PublicDocument(302, "text/html", "", location)
+        if not self.ogc_api or "/ogc/features/v1" not in url:
+            return PublicDocument(404, "text/plain", "missing")
+        base = "http://203.0.113.20:8080/geoserver/ogc/features/v1"
+        if url.rstrip("/").endswith("/ogc/features/v1") or "/ogc/features/v1?" in url:
+            links = [
+                {"href": f"{base}?f=application/json", "rel": "self", "type": "application/json"},
+                {
+                    "href": f"{base}/conformance?f=application/json",
+                    "rel": "conformance",
+                    "type": "application/json",
+                },
+                {
+                    "href": f"{base}/collections?f=application/json",
+                    "rel": "data",
+                    "type": "application/json",
+                },
+            ]
+            if self.openapi:
+                links.append(
+                    {
+                        "href": f"{base}/openapi?f=application/json",
+                        "rel": "service-desc",
+                        "type": "application/vnd.oai.openapi+json",
+                    }
+                )
+            if self.service_doc:
+                links.append(
+                    {
+                        "href": f"{base}/openapi?f=text/html",
+                        "rel": "service-doc",
+                        "type": "text/html",
+                    }
+                )
+            return PublicDocument(200, "application/json", json.dumps({"links": links}))
+        if "/conformance" in url:
+            return PublicDocument(200, "application/json", '{"conformsTo":[]}')
+        if "/openapi" in url and "text/html" in url:
+            return PublicDocument(self.html_status, self.html_type, "<html>docs</html>")
+        if "/openapi" in url:
+            return PublicDocument(200, "application/json", '{"openapi":"3.0.0"}')
+        return PublicDocument(404, "text/plain", "missing")
 
     def _maybe_fail(self) -> None:
         if self.mode == "auth":
@@ -374,3 +440,70 @@ def test_http_client_handles_auth_timeout_redirect_and_omits_secrets(caplog) -> 
         reader.fetch_public(
             "http://admin:secret@127.0.0.1:8080/geoserver/ide/wms", "application/xml"
         )
+
+
+def _registered(test_client: TestClient) -> int:
+    created = test_client.post("/api/v1/geoserver/instances", json=_body(), headers=_auth())
+    assert created.status_code == 201
+    return created.json()["id"]
+
+
+def test_instance_access_returns_verified_external_links(api) -> None:
+    test_client, _repository, client = api
+    instance_id = _registered(test_client)
+    response = test_client.get(
+        f"/api/v1/geoserver/instances/{instance_id}/access",
+        headers=_auth(),
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["web_url"] == "http://203.0.113.20:8080/geoserver/web/"
+    assert body["ogc_api_status"] == "AVAILABLE"
+    assert body["documentation_url"].endswith("/openapi?f=text/html")
+    assert body["openapi_url"].endswith("/openapi?f=application/json")
+    assert body["documentation_url"] != body["openapi_url"]
+    assert "password" not in response.text
+    assert SECRET not in response.text
+    assert client.calls == []
+
+
+def test_instance_access_hides_missing_html_and_rejects_foreign_redirects(api) -> None:
+    test_client, _repository, client = api
+    instance_id = _registered(test_client)
+    client.html_status = 500
+    client.html_type = "application/json"
+    failed = test_client.get(
+        f"/api/v1/geoserver/instances/{instance_id}/access",
+        headers=_auth(),
+    )
+    assert failed.status_code == 200
+    assert failed.json()["documentation_url"] is None
+    assert failed.json()["openapi_url"].endswith("/openapi?f=application/json")
+    client.html_status = 200
+    client.html_type = "application/json"
+    substituted = test_client.get(
+        f"/api/v1/geoserver/instances/{instance_id}/access",
+        headers=_auth(),
+    )
+    assert substituted.json()["documentation_url"] is None
+    client.foreign_web = True
+    foreign = test_client.get(
+        f"/api/v1/geoserver/instances/{instance_id}/access",
+        headers=_auth(),
+    )
+    assert foreign.json()["web_url"] is None
+    assert "169.254.169.254" not in foreign.text
+    client.ogc_api = False
+    absent = test_client.get(
+        f"/api/v1/geoserver/instances/{instance_id}/access",
+        headers=_auth(),
+    )
+    assert absent.json()["ogc_api_status"] == "UNAVAILABLE"
+    assert absent.json()["documentation_url"] is None
+    anonymous = test_client.get(f"/api/v1/geoserver/instances/{instance_id}/access")
+    assert anonymous.status_code == 401
+    forbidden = test_client.get(
+        f"/api/v1/geoserver/instances/{instance_id}/access",
+        headers=_auth([]),
+    )
+    assert forbidden.status_code == 403
