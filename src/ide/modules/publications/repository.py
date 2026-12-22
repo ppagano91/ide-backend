@@ -1,6 +1,6 @@
 """Persistence for dataset publications and the catalog rows they depend on."""
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from ide.modules.data_resources.models import DataResource
@@ -58,7 +58,77 @@ class PublicationRepository:
         return list(rows)
 
     def get(self, publication_id: int) -> DatasetPublication | None:
-        return self._session.get(DatasetPublication, publication_id)
+        return self._session.scalar(
+            select(DatasetPublication)
+            .options(
+                joinedload(DatasetPublication.dataset),
+                joinedload(DatasetPublication.geoserver),
+            )
+            .where(DatasetPublication.id == publication_id)
+        )
+
+    def list_publications(
+        self,
+        *,
+        query: str | None,
+        validation_status: str | None,
+        geoserver_id: int | None,
+        dataset_id: int | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[DatasetPublication], int]:
+        statement = select(DatasetPublication).options(
+            joinedload(DatasetPublication.dataset),
+            joinedload(DatasetPublication.geoserver),
+        )
+        counted = select(func.count()).select_from(DatasetPublication)
+        if dataset_id is not None:
+            statement = statement.where(DatasetPublication.dataset_id == dataset_id)
+            counted = counted.where(DatasetPublication.dataset_id == dataset_id)
+        if geoserver_id is not None:
+            statement = statement.where(DatasetPublication.geoserver_id == geoserver_id)
+            counted = counted.where(DatasetPublication.geoserver_id == geoserver_id)
+        if validation_status is not None:
+            statement = statement.where(DatasetPublication.validation_status == validation_status)
+            counted = counted.where(DatasetPublication.validation_status == validation_status)
+        if query:
+            pattern = f"%{_escape_like(query)}%"
+            statement = statement.join(DatasetPublication.dataset)
+            counted = counted.join(Dataset, Dataset.id == DatasetPublication.dataset_id)
+            matched = or_(
+                Dataset.code.ilike(pattern, escape="\\"),
+                Dataset.name.ilike(pattern, escape="\\"),
+                DatasetPublication.layer_name.ilike(pattern, escape="\\"),
+                DatasetPublication.workspace_name.ilike(pattern, escape="\\"),
+            )
+            statement = statement.where(matched)
+            counted = counted.where(matched)
+        total = self._session.scalar(counted)
+        rows = self._session.scalars(
+            statement.order_by(DatasetPublication.id).limit(limit).offset(offset)
+        ).unique()
+        return list(rows), int(total or 0)
+
+    def count_datastore(
+        self,
+        geoserver_id: int,
+        workspace_name: str,
+        datastore_name: str,
+    ) -> int:
+        total = self._session.scalar(
+            select(func.count())
+            .select_from(DatasetPublication)
+            .where(
+                DatasetPublication.geoserver_id == geoserver_id,
+                DatasetPublication.workspace_name == workspace_name,
+                DatasetPublication.datastore_name == datastore_name,
+            )
+        )
+        return int(total or 0)
+
+    def delete(self, publication: DatasetPublication) -> None:
+        self._session.delete(publication)
+        self._session.commit()
 
     def find_layer(
         self,
@@ -103,3 +173,7 @@ class PublicationRepository:
 
     def source_of(self, dataset: Dataset) -> DataSource:
         return dataset.resource.source
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")

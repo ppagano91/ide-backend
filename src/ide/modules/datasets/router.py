@@ -49,6 +49,11 @@ _ERRORS = {
         "dataset_status_empty",
         "The status change must include status or visibility.",
     ),
+    "publication_exposed": (
+        409,
+        "publication_exposed",
+        "The dataset still has a GeoServer publication.",
+    ),
 }
 
 

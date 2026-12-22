@@ -81,6 +81,14 @@ class DatasetRepository:
         )
         return list(rows), int(total or 0)
 
+    def has_publication(self, dataset_id: int) -> bool:
+        publication = self._session.scalar(
+            select(DatasetPublication.id)
+            .where(DatasetPublication.dataset_id == dataset_id)
+            .limit(1)
+        )
+        return publication is not None
+
     def has_external_links(self, dataset_id: int) -> bool:
         publication = self._session.scalar(
             select(DatasetPublication.id)

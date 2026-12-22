@@ -82,6 +82,37 @@ _ERRORS = {
     ),
     "srid_mismatch": (422, "srid_mismatch", "The layer SRID does not match the resource."),
     "publication_not_ready": (409, "publication_not_ready", "The publication is not complete."),
+    "publication_status_invalid": (
+        422,
+        "publication_status_invalid",
+        "The publication status filter is not valid.",
+    ),
+    "datastore_missing": (422, "datastore_missing", "The published datastore is not available."),
+    "publication_inconsistent": (
+        422,
+        "publication_inconsistent",
+        "The published layer does not match the recorded configuration.",
+    ),
+    "publication_managed": (
+        409,
+        "publication_managed",
+        "A layer created by the IDE must be unpublished.",
+    ),
+    "publication_not_managed": (
+        409,
+        "publication_not_managed",
+        "A linked layer cannot be unpublished.",
+    ),
+    "publication_identity_unconfirmed": (
+        409,
+        "publication_identity_unconfirmed",
+        "The remote layer identity could not be confirmed.",
+    ),
+    "unpublish_incomplete": (
+        409,
+        "unpublish_incomplete",
+        "The unpublish operation did not finish.",
+    ),
     "publication_failed": (422, "publication_failed", "The publication did not complete."),
     "compensation_failed": (
         422,
@@ -232,18 +263,37 @@ def link_publication(
 ) -> PublicationResponse:
     """Record a link to an existing layer without changing GeoServer."""
     publication = _call(lambda: service.link(payload))
-    return PublicationResponse.model_validate(publication)
+    return service.present(publication)
 
 
-@router.get("", response_model=PublicationPage, summary="Publicaciones de un dataset")
+@router.get("", response_model=PublicationPage, summary="Publicaciones")
 def list_publications(
-    dataset_id: Annotated[int, Query(ge=1)],
     _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
     service: Annotated[PublicationService, Depends(get_publication_service)],
+    dataset_id: Annotated[int | None, Query(ge=1)] = None,
+    geoserver_id: Annotated[int | None, Query(ge=1)] = None,
+    validation_status: Annotated[str | None, Query(min_length=1, max_length=32)] = None,
+    q: Annotated[str | None, Query(min_length=1, max_length=256)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> PublicationPage:
-    """Return the publications recorded for one dataset."""
-    rows = _call(lambda: service.list_for_dataset(dataset_id))
-    return PublicationPage(items=[PublicationResponse.model_validate(row) for row in rows])
+    """Return recorded publications. Credentials are omitted."""
+    rows, total = _call(
+        lambda: service.list_publications(
+            query=q,
+            validation_status=validation_status,
+            geoserver_id=geoserver_id,
+            dataset_id=dataset_id,
+            limit=limit,
+            offset=offset,
+        )
+    )
+    return PublicationPage(
+        items=[service.present(row) for row in rows],
+        limit=limit,
+        offset=offset,
+        total=total,
+    )
 
 
 @router.post("", response_model=PublicationResponse, status_code=201, summary="Publicar dataset")
@@ -254,7 +304,7 @@ def create_publication(
 ) -> PublicationResponse:
     """Publish one eligible dataset. A repeated successful request is returned as is."""
     publication = _call(lambda: service.publish(payload))
-    return PublicationResponse.model_validate(publication)
+    return service.present(publication)
 
 
 @router.get(
@@ -268,7 +318,7 @@ def get_publication(
     service: Annotated[PublicationService, Depends(get_publication_service)],
 ) -> PublicationResponse:
     """Return one publication and its last status."""
-    return PublicationResponse.model_validate(_call(lambda: service.get(publication_id)))
+    return service.present(_call(lambda: service.get(publication_id)))
 
 
 @router.post(
@@ -282,21 +332,49 @@ def verify_publication(
     service: Annotated[PublicationService, Depends(get_publication_service)],
 ) -> PublicationResponse:
     """Check that the published layer is still readable in GeoServer."""
-    return PublicationResponse.model_validate(_call(lambda: service.verify(publication_id)))
+    return service.present(_call(lambda: service.verify(publication_id)))
 
 
 @router.get(
     "/{publication_id}/services",
     response_model=PublicationServices,
-    summary="Referencias WMS y WFS",
+    summary="Servicios OGC de la publicación",
 )
 def publication_services(
     publication_id: Annotated[int, Path(ge=1)],
     _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
     service: Annotated[PublicationService, Depends(get_publication_service)],
 ) -> PublicationServices:
-    """Return WMS and WFS references without administrative credentials."""
+    """Return public OGC availability and links without administrative credentials."""
     return _call(lambda: service.services(publication_id))
+
+
+@router.delete(
+    "/{publication_id}",
+    status_code=204,
+    summary="Desvincular publicación",
+)
+def unlink_publication(
+    publication_id: Annotated[int, Path(ge=1)],
+    _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
+    service: Annotated[PublicationService, Depends(get_publication_service)],
+) -> None:
+    """Remove a linked publication without changing GeoServer."""
+    _call(lambda: service.unlink(publication_id))
+
+
+@router.post(
+    "/{publication_id}/unpublish",
+    status_code=204,
+    summary="Despublicar capa",
+)
+def unpublish_publication(
+    publication_id: Annotated[int, Path(ge=1)],
+    _: Annotated[AuthenticatedUser, Depends(_MANAGE)],
+    service: Annotated[PublicationService, Depends(get_publication_service)],
+) -> None:
+    """Remove an IDE-owned layer after confirming its remote identity."""
+    _call(lambda: service.unpublish(publication_id))
 
 
 def _call[T](action: Callable[[], T]) -> T:

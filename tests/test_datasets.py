@@ -25,6 +25,7 @@ class MemoryRepository:
         self.datasets: dict[int, Dataset] = {}
         self.resources: dict[int, DataResource] = {}
         self.links: set[int] = set()
+        self.publications: set[int] = set()
         self._next = 1
 
     def list_datasets(
@@ -65,6 +66,9 @@ class MemoryRepository:
     def list_resources(self, *, limit: int, offset: int) -> tuple[list[DataResource], int]:
         rows = [self.resources[key] for key in sorted(self.resources)]
         return rows[offset : offset + limit], len(rows)
+
+    def has_publication(self, dataset_id: int) -> bool:
+        return dataset_id in self.publications
 
     def has_external_links(self, dataset_id: int) -> bool:
         return dataset_id in self.links
@@ -215,6 +219,39 @@ def test_update_associate_and_change_status(api: tuple[TestClient, MemoryReposit
     assert activated.status_code == 200
     assert activated.json()["status"] == "ACTIVE"
     assert activated.json()["visibility"] == "PRIVATE"
+
+
+def test_status_change_is_blocked_while_a_publication_exists(
+    api: tuple[TestClient, MemoryRepository],
+) -> None:
+    client, repository = api
+    assert _create(client).status_code == 201
+    client.patch(
+        "/api/v1/datasets/1/status",
+        json={"status": "ACTIVE"},
+        headers=_auth(DATASET_ROLE),
+    )
+    client.patch(
+        "/api/v1/datasets/1/status",
+        json={"visibility": "PUBLIC"},
+        headers=_auth(DATASET_ROLE),
+    )
+    repository.publications.add(1)
+    hidden = client.patch(
+        "/api/v1/datasets/1/status",
+        json={"visibility": "PRIVATE"},
+        headers=_auth(DATASET_ROLE),
+    )
+    assert hidden.status_code == 409
+    assert hidden.json()["error"]["code"] == "publication_exposed"
+    inactive = client.patch(
+        "/api/v1/datasets/1/status",
+        json={"status": "INACTIVE"},
+        headers=_auth(DATASET_ROLE),
+    )
+    assert inactive.status_code == 409
+    assert repository.datasets[1].visibility == "PUBLIC"
+    assert repository.datasets[1].status == "ACTIVE"
 
 
 def test_missing_resource_duplicate_and_validation(

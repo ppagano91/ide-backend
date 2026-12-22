@@ -18,6 +18,7 @@ from ide.modules.geoserver.client import (
     GeoserverRedirect,
     GeoserverTimeout,
     GeoserverUnavailable,
+    GeoserverUnexpected,
     HttpxGeoserverClient,
 )
 from ide.modules.geoserver.destinations import normalize_base_url
@@ -351,3 +352,25 @@ def test_http_client_handles_auth_timeout_redirect_and_omits_secrets(caplog) -> 
     slow = HttpxGeoserverClient(1.0, transport=httpx.MockTransport(timeout))
     with pytest.raises(GeoserverTimeout):
         slow.probe("http://127.0.0.1:8080/geoserver", "admin", SECRET)
+
+    def public(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("authorization") is None
+        if request.url.path.endswith("/wms"):
+            return httpx.Response(
+                200, text="<Capabilities><Name>manzanas_caba</Name></Capabilities>"
+            )
+        return httpx.Response(404)
+
+    reader = HttpxGeoserverClient(1.0, transport=httpx.MockTransport(public))
+    document = reader.fetch_public(
+        "http://127.0.0.1:8080/geoserver/ide/wms?service=WMS&request=GetCapabilities",
+        "application/xml",
+    )
+    assert document.status_code == 200
+    assert "manzanas_caba" in document.text
+    with pytest.raises(GeoserverUnexpected):
+        reader.fetch_public("file:///etc/passwd", "application/xml")
+    with pytest.raises(GeoserverUnexpected):
+        reader.fetch_public(
+            "http://admin:secret@127.0.0.1:8080/geoserver/ide/wms", "application/xml"
+        )

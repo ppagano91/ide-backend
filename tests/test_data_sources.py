@@ -42,6 +42,10 @@ class MemoryRepository:
         self.resource_counts: dict[int, int] = {}
         self._next = 1
         self._schema_next = 1
+        self.published_sources: set[int] = set()
+
+    def has_publication_for_source(self, source_id: int) -> bool:
+        return source_id in self.published_sources
 
     def list_sources(self, *, limit: int, offset: int) -> tuple[list[DataSource], int]:
         ordered = [self.rows[key] for key in sorted(self.rows)]
@@ -387,6 +391,27 @@ def test_verify_and_activation_are_explicit(api) -> None:
     assert disabled.status_code == 200
     assert disabled.json()["is_active"] is False
     assert len(probe.calls) == calls_before_disable
+
+
+def test_deactivation_is_blocked_while_a_publication_exists(api) -> None:
+    test_client, repository, _probe = api
+    headers = _auth()
+    source_id = test_client.post("/api/v1/data-sources", json=_body(), headers=headers).json()["id"]
+    enabled = test_client.patch(
+        f"/api/v1/data-sources/{source_id}/status",
+        json={"is_active": True},
+        headers=headers,
+    )
+    assert enabled.status_code == 200
+    repository.published_sources.add(source_id)
+    blocked = test_client.patch(
+        f"/api/v1/data-sources/{source_id}/status",
+        json={"is_active": False},
+        headers=headers,
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["error"]["code"] == "publication_exposed"
+    assert repository.rows[source_id].is_active is True
 
 
 def test_enable_without_a_resolvable_credential_is_rejected(api) -> None:

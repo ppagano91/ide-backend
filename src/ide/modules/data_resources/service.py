@@ -325,11 +325,13 @@ class DataResourceService:
     def set_resource_active(self, resource_id: int, *, is_active: bool) -> DataResource:
         resource = self._require_resource(resource_id)
         if not is_active:
+            self._reject_exposed_resource(resource.id)
             resource.is_active = False
             return self._repository.save(resource)
         resource, outcome = self.verify(resource_id)
         if outcome != "valid":
-            if outcome in {"not_found", "incompatible"} and resource.is_active:
+            exposed = self._repository.has_publication_for_resource(resource.id)
+            if outcome in {"not_found", "incompatible"} and resource.is_active and not exposed:
                 resource.is_active = False
                 self._repository.save(resource)
             if outcome == "unavailable":
@@ -597,8 +599,14 @@ class DataResourceService:
     def _deactivate(self, source: DataSource) -> None:
         if not source.is_active:
             return
+        if self._repository.has_publication_for_source(source.id):
+            return
         source.is_active = False
         self._repository.save_source(source)
+
+    def _reject_exposed_resource(self, resource_id: int) -> None:
+        if self._repository.has_publication_for_resource(resource_id):
+            raise DataResourceRejected("publication_exposed")
 
     def _save_column(
         self,

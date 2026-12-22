@@ -63,6 +63,7 @@ def test_openapi_document_is_generated(client) -> None:
         "/api/v1/publications/{publication_id}",
         "/api/v1/publications/{publication_id}/verify",
         "/api/v1/publications/{publication_id}/services",
+        "/api/v1/publications/{publication_id}/unpublish",
     }
     health = document["paths"]["/health"]["get"]
     identity = document["paths"]["/api/v1/auth/me"]["get"]

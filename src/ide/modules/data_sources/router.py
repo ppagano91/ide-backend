@@ -35,6 +35,11 @@ _ERRORS = {
     "not_found": (404, "not_found", "The data source does not exist."),
     "name_conflict": (409, "name_conflict", "A data source with this name already exists."),
     "source_in_use": (409, "source_in_use", "The data source has registered resources."),
+    "publication_exposed": (
+        409,
+        "publication_exposed",
+        "The data source still has a GeoServer publication.",
+    ),
     "destination_not_allowed": (
         422,
         "destination_not_allowed",

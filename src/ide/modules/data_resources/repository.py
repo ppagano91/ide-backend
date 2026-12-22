@@ -4,6 +4,8 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ide.modules.datasets.models import Dataset
+from ide.modules.geoserver.models import DatasetPublication
 from ide.modules.registry import DataResource, DataResourceColumn, DataSource, DataSourceSchema
 
 
@@ -101,6 +103,25 @@ class DataResourceRepository:
         self._commit()
         self._session.refresh(column)
         return column
+
+    def has_publication_for_resource(self, resource_id: int) -> bool:
+        publication = self._session.scalar(
+            select(DatasetPublication.id)
+            .join(Dataset, Dataset.id == DatasetPublication.dataset_id)
+            .where(Dataset.resource_id == resource_id)
+            .limit(1)
+        )
+        return publication is not None
+
+    def has_publication_for_source(self, source_id: int) -> bool:
+        publication = self._session.scalar(
+            select(DatasetPublication.id)
+            .join(Dataset, Dataset.id == DatasetPublication.dataset_id)
+            .join(DataResource, DataResource.id == Dataset.resource_id)
+            .where(DataResource.source_id == source_id)
+            .limit(1)
+        )
+        return publication is not None
 
     def enabled_schema_names(self, source_id: int) -> list[str]:
         rows = self._session.scalars(

@@ -65,6 +65,11 @@ _ERRORS = {
     "source_not_found": (404, "source_not_found", "The data source does not exist."),
     "object_not_found": (404, "object_not_found", "The external relation is not visible."),
     "source_inactive": (409, "source_inactive", "The data source is not active."),
+    "publication_exposed": (
+        409,
+        "publication_exposed",
+        "The resource still has a GeoServer publication.",
+    ),
     "resource_conflict": (409, "resource_conflict", "The relation is already registered."),
     "credential_unavailable": (
         409,

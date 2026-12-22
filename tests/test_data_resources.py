@@ -49,6 +49,14 @@ class MemoryRepository:
         self._next = 1
         self._next_column = 1
         self.fail_insert = False
+        self.published_resources: set[int] = set()
+        self.published_sources: set[int] = set()
+
+    def has_publication_for_resource(self, resource_id: int) -> bool:
+        return resource_id in self.published_resources
+
+    def has_publication_for_source(self, source_id: int) -> bool:
+        return source_id in self.published_sources
 
     def list_resources(
         self,
@@ -1102,6 +1110,16 @@ def test_activation_requires_a_valid_relation_and_records_require_it(api) -> Non
     )
     assert enabled.status_code == 200
     assert enabled.json()["is_active"] is True
+    repository.published_resources.add(resource_id)
+    blocked = test_client.patch(
+        f"/api/v1/data-resources/{resource_id}/status",
+        json={"is_active": False},
+        headers=_auth(MANAGE_ROLE),
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["error"]["code"] == "publication_exposed"
+    assert repository.rows[resource_id].is_active is True
+    repository.published_resources.clear()
     disabled = test_client.patch(
         f"/api/v1/data-resources/{resource_id}/status",
         json={"is_active": False},

@@ -93,7 +93,10 @@ class PublicationResponse(BaseModel):
 
     id: int
     dataset_id: int
+    dataset_code: str | None = None
+    dataset_name: str | None = None
     geoserver_id: int
+    geoserver_name: str | None = None
     workspace_name: str
     datastore_name: str | None
     layer_name: str
@@ -119,9 +122,12 @@ class PublicationResponse(BaseModel):
 
 
 class PublicationPage(BaseModel):
-    """Publications of one dataset."""
+    """A page of publications. Credentials are omitted."""
 
     items: list[PublicationResponse]
+    limit: int
+    offset: int
+    total: int
 
 
 class LayerSummary(BaseModel):
@@ -154,11 +160,24 @@ class LayerInspection(BaseModel):
     username: str | None = None
 
 
+class OgcServiceResponse(BaseModel):
+    """Public status of one OGC service. Administrative credentials are omitted."""
+
+    service: str
+    status: str
+    capabilities_url: str | None = None
+    api_url: str | None = None
+    collection_url: str | None = None
+    openapi_url: str | None = None
+    documentation_url: str | None = None
+
+
 class PublicationServices(BaseModel):
-    """WMS and WFS references. Administrative credentials are not included."""
+    """Public OGC references for one publication. Credentials are not included."""
 
     qualified_name: str
     wms_url: str
     wfs_url: str
     wms_available: bool
     wfs_available: bool
+    items: list[OgcServiceResponse]

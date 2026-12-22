@@ -4,6 +4,8 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ide.modules.datasets.models import Dataset
+from ide.modules.geoserver.models import DatasetPublication
 from ide.modules.registry import DataResource, DataSource, DataSourceSchema
 
 
@@ -84,6 +86,16 @@ class DataSourceRepository:
         self._session.delete(row)
         self._commit()
         return True
+
+    def has_publication_for_source(self, source_id: int) -> bool:
+        publication = self._session.scalar(
+            select(DatasetPublication.id)
+            .join(Dataset, Dataset.id == DatasetPublication.dataset_id)
+            .join(DataResource, DataResource.id == Dataset.resource_id)
+            .where(DataResource.source_id == source_id)
+            .limit(1)
+        )
+        return publication is not None
 
     def count_resources(self, source_id: int) -> int:
         total = self._session.scalar(

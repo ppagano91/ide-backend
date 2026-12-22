@@ -1,5 +1,6 @@
 """Dataset publication tests. They do not call GeoServer or an external database."""
 
+import json
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from ide.main import create_app
 from ide.modules.auth.jwks import JwksClient
 from ide.modules.data_sources.destinations import DestinationPolicy
 from ide.modules.data_sources.secrets import LocalEncryptedStore
-from ide.modules.geoserver.client import GeoserverProbe, GeoserverUnavailable
+from ide.modules.geoserver.client import GeoserverProbe, GeoserverUnavailable, PublicDocument
 from ide.modules.geoserver.models import DatasetPublication, GeoserverInstance
 from ide.modules.publications.geometry import PublishableGeometry
 from ide.modules.publications.router import get_publication_service
@@ -32,6 +33,7 @@ class MemoryPublicationRepository:
         self.instances: dict[int, GeoserverInstance] = {}
         self.publications: dict[int, DatasetPublication] = {}
         self.enabled = {1: {"catastro"}}
+        self.fail_delete = False
         self._next = 1
 
     def get_dataset(self, dataset_id: int) -> object | None:
@@ -55,6 +57,56 @@ class MemoryPublicationRepository:
 
     def get(self, publication_id: int) -> DatasetPublication | None:
         return self.publications.get(publication_id)
+
+    def list_publications(
+        self,
+        *,
+        query: str | None,
+        validation_status: str | None,
+        geoserver_id: int | None,
+        dataset_id: int | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[DatasetPublication], int]:
+        rows = [self.publications[key] for key in sorted(self.publications)]
+        if dataset_id is not None:
+            rows = [row for row in rows if row.dataset_id == dataset_id]
+        if geoserver_id is not None:
+            rows = [row for row in rows if row.geoserver_id == geoserver_id]
+        if validation_status is not None:
+            rows = [row for row in rows if row.validation_status == validation_status]
+        if query:
+            needle = query.casefold()
+            matched = []
+            for row in rows:
+                dataset = self.datasets.get(row.dataset_id)
+                code = "" if dataset is None else str(getattr(dataset, "code", ""))
+                name = "" if dataset is None else str(getattr(dataset, "name", "") or "")
+                haystack = " ".join((code, name, row.layer_name, row.workspace_name)).casefold()
+                if needle in haystack:
+                    matched.append(row)
+            rows = matched
+        return rows[offset : offset + limit], len(rows)
+
+    def count_datastore(
+        self,
+        geoserver_id: int,
+        workspace_name: str,
+        datastore_name: str,
+    ) -> int:
+        return sum(
+            1
+            for row in self.publications.values()
+            if row.geoserver_id == geoserver_id
+            and row.workspace_name == workspace_name
+            and row.datastore_name == datastore_name
+        )
+
+    def delete(self, publication: DatasetPublication) -> None:
+        if self.fail_delete:
+            self.fail_delete = False
+            raise RuntimeError("catalog unavailable")
+        self.publications.pop(publication.id, None)
 
     def find_layer(
         self,
@@ -131,6 +183,15 @@ class FakePublisher:
         self.deleted_stores = 0
         self.fail_layer = False
         self.down = False
+        self.auth_failed = False
+        self.wmts_layers: set[str] | None = None
+        self.ogc_api = True
+        self.ogc_collections: set[str] | None = None
+        self.openapi = True
+        self.service_doc = True
+        self.public_status: dict[str, int] = {}
+        self.public_bodies: dict[str, str] = {}
+        self.foreign_link = False
 
     def probe(self, base_url: str, username: str, password: str) -> GeoserverProbe:
         del base_url, username, password
@@ -167,6 +228,7 @@ class FakePublisher:
 
     def list_feature_types(self, base_url, username, password, workspace, datastore):
         del base_url, username, password
+        self._ready()
         return [
             name
             for (item_workspace, item_store, name) in self.layers
@@ -177,6 +239,14 @@ class FakePublisher:
         del base_url, username, password
         self._ready()
         return self.layers.get((workspace, datastore, feature_type))
+
+    def get_layer(self, base_url, username, password, workspace, layer):
+        del base_url, username, password
+        self._ready()
+        for (item_workspace, _store, name), _feature in self.layers.items():
+            if item_workspace == workspace and name == layer:
+                return {"name": name, "resource": f"{workspace}:{name}"}
+        return None
 
     def create_feature_type(
         self,
@@ -202,11 +272,13 @@ class FakePublisher:
 
     def delete_feature_type(self, base_url, username, password, workspace, datastore, feature_type):
         del base_url, username, password
+        self._ready()
         self.layers.pop((workspace, datastore, feature_type), None)
         self.deleted_layers += 1
 
     def delete_datastore(self, base_url, username, password, workspace, datastore):
         del base_url, username, password
+        self._ready()
         self.datastores.pop((workspace, datastore), None)
         self.deleted_stores += 1
 
@@ -216,7 +288,108 @@ class FakePublisher:
             name == layer and item_workspace == workspace for item_workspace, _, name in self.layers
         )
 
+    def fetch_public(self, url: str, accept: str) -> PublicDocument:
+        self._ready()
+        for marker, status in self.public_status.items():
+            if marker in url:
+                return PublicDocument(status, "text/plain", "denied")
+        for marker, body in self.public_bodies.items():
+            if marker in url:
+                return PublicDocument(200, "text/html", body)
+        if accept == "text/html" and "/openapi" in url and "text/html" in url:
+            return PublicDocument(
+                500, "application/json", '{"title":"No acceptable representation"}'
+            )
+        if "/wms?" in url or "/wfs?" in url:
+            names = "".join(f"<Name>{name}</Name>" for _, _, name in self.layers)
+            return PublicDocument(200, "application/xml", f"<Capabilities>{names}</Capabilities>")
+        if "/gwc/service/wmts" in url:
+            listed = self.wmts_layers
+            if listed is None:
+                listed = {f"{workspace}:{name}" for workspace, _, name in self.layers}
+            names = "".join(f"<Identifier>{name}</Identifier>" for name in sorted(listed))
+            return PublicDocument(200, "application/xml", f"<Capabilities>{names}</Capabilities>")
+        if "/ogc/features/v1" not in url:
+            return PublicDocument(404, "text/plain", "missing")
+        if not self.ogc_api:
+            return PublicDocument(404, "text/plain", "missing")
+        base = "http://203.0.113.20:8080/geoserver/ogc/features/v1"
+        if url.rstrip("/").endswith("/ogc/features/v1") or "/ogc/features/v1?" in url:
+            openapi = f"{base}/openapi?f=application/json"
+            doc = f"{base}/openapi?f=text/html"
+            if self.foreign_link:
+                openapi = "http://169.254.169.254/latest/meta-data"
+            links = [
+                {"href": f"{base}?f=application/json", "rel": "self", "type": "application/json"},
+                {
+                    "href": f"{base}/conformance?f=application/json",
+                    "rel": "conformance",
+                    "type": "application/json",
+                },
+                {
+                    "href": f"{base}/collections?f=application/json",
+                    "rel": "data",
+                    "type": "application/json",
+                },
+            ]
+            if self.openapi:
+                links.append(
+                    {
+                        "href": openapi,
+                        "rel": "service-desc",
+                        "type": "application/vnd.oai.openapi+json",
+                    }
+                )
+            if self.service_doc:
+                links.append({"href": doc, "rel": "service-doc", "type": "text/html"})
+            return PublicDocument(200, "application/json", json.dumps({"links": links}))
+        if "/conformance" in url:
+            return PublicDocument(200, "application/json", '{"conformsTo":[]}')
+        if "/openapi" in url:
+            if not self.openapi and "f=application" in url:
+                return PublicDocument(404, "text/plain", "missing")
+            if "text/html" in url and not self.service_doc:
+                return PublicDocument(404, "text/plain", "missing")
+            return PublicDocument(200, "application/json", '{"openapi":"3.0.0"}')
+        if url.split("?", 1)[0].endswith("/collections"):
+            listed = self.ogc_collections
+            if listed is None:
+                listed = {f"{workspace}:{name}" for workspace, _, name in self.layers}
+            rows = []
+            for collection_id in sorted(listed):
+                rows.append(
+                    {
+                        "id": collection_id,
+                        "links": [
+                            {
+                                "href": f"{base}/collections/{collection_id}?f=application/json",
+                                "rel": "self",
+                                "type": "application/json",
+                            },
+                            {
+                                "href": f"{base}/collections/{collection_id}?f=text/html",
+                                "rel": "alternate",
+                                "type": "text/html",
+                            },
+                        ],
+                    }
+                )
+            return PublicDocument(200, "application/json", json.dumps({"collections": rows}))
+        if "/collections/" in url:
+            collection_id = url.split("/collections/", 1)[1].split("?", 1)[0]
+            listed = self.ogc_collections
+            if listed is None:
+                listed = {f"{workspace}:{name}" for workspace, _, name in self.layers}
+            if collection_id not in listed:
+                return PublicDocument(404, "text/plain", "missing")
+            return PublicDocument(200, "application/json", json.dumps({"id": collection_id}))
+        return PublicDocument(404, "text/plain", "missing")
+
     def _ready(self) -> None:
+        if self.auth_failed:
+            from ide.modules.geoserver.client import GeoserverAuthFailed
+
+            raise GeoserverAuthFailed
         if self.down:
             raise GeoserverUnavailable
 
@@ -252,6 +425,7 @@ def _dataset(**overrides: object) -> SimpleNamespace:
     dataset = SimpleNamespace(
         id=4,
         code="manzanas_caba",
+        name="Manzanas de CABA",
         status="ACTIVE",
         visibility="PUBLIC",
         resource=resource,
@@ -645,6 +819,130 @@ def test_link_rejects_conflicts_origin_srid_and_ineligible_datasets(api) -> None
     assert publisher.deleted_stores == 0
 
 
+def test_list_filters_and_verify_outcomes(api) -> None:
+    client, repository, publisher, _geometry = api
+    headers = _auth()
+    created = client.post("/api/v1/publications", json=_body(), headers=headers)
+    publication_id = created.json()["id"]
+    listed = client.get("/api/v1/publications?q=manzanas&validation_status=VALID", headers=headers)
+    assert listed.status_code == 200
+    assert listed.json()["total"] == 1
+    assert listed.json()["items"][0]["dataset_code"] == "manzanas_caba"
+    assert listed.json()["items"][0]["geoserver_name"] == "principal"
+    assert listed.json()["limit"] == 50
+    empty = client.get("/api/v1/publications?geoserver_id=9", headers=headers)
+    assert empty.json()["total"] == 0
+    verified = client.post(f"/api/v1/publications/{publication_id}/verify", headers=headers)
+    assert verified.status_code == 200
+    assert verified.json()["validation_status"] == "VALID"
+    publisher.layers.clear()
+    missing = client.post(f"/api/v1/publications/{publication_id}/verify", headers=headers)
+    assert missing.status_code == 422
+    assert missing.json()["error"]["code"] == "layer_missing"
+    assert repository.publications[publication_id].validation_status == "NOT_FOUND"
+    publisher.layers[("ide", "ds_1", "manzanas_caba")] = {
+        "name": "manzanas_caba",
+        "nativeName": "ct_manzanas",
+        "srs": "EPSG:97433",
+    }
+    restored = client.post(f"/api/v1/publications/{publication_id}/verify", headers=headers)
+    assert restored.status_code == 200
+    publisher.layers[("ide", "ds_1", "manzanas_caba")]["srs"] = "EPSG:4326"
+    inconsistent = client.post(f"/api/v1/publications/{publication_id}/verify", headers=headers)
+    assert inconsistent.json()["error"]["code"] == "srid_mismatch"
+    assert repository.publications[publication_id].validation_status == "ERROR"
+    publisher.layers[("ide", "ds_1", "manzanas_caba")]["srs"] = "EPSG:97433"
+    client.post(f"/api/v1/publications/{publication_id}/verify", headers=headers)
+    publisher.down = True
+    down = client.post(f"/api/v1/publications/{publication_id}/verify", headers=headers)
+    assert down.json()["error"]["code"] == "geoserver_unavailable"
+    assert repository.publications[publication_id].validation_status == "VALID"
+    publisher.down = False
+    publisher.auth_failed = True
+    denied = client.post(f"/api/v1/publications/{publication_id}/verify", headers=headers)
+    assert denied.json()["error"]["code"] == "authentication_failed"
+    assert repository.publications[publication_id].validation_status == "VALID"
+    anonymous = client.get("/api/v1/publications")
+    assert anonymous.status_code == 401
+    forbidden = client.delete(f"/api/v1/publications/{publication_id}", headers=_auth([]))
+    assert forbidden.status_code == 403
+
+
+def test_unlink_does_not_change_geoserver_and_managed_layer_is_rejected(api) -> None:
+    client, repository, publisher, _geometry = api
+    headers = _auth()
+    _seed_external_layer(publisher)
+    linked = client.post("/api/v1/publications/link", json=_link_body(), headers=headers)
+    publication_id = linked.json()["id"]
+    removed = client.delete(f"/api/v1/publications/{publication_id}", headers=headers)
+    assert removed.status_code == 204
+    assert publication_id not in repository.publications
+    assert ("ide", "externo", "manzanas_ext") in publisher.layers
+    assert ("ide", "externo") in publisher.datastores
+    assert publisher.deleted_layers == 0
+    assert publisher.deleted_stores == 0
+    again = client.delete(f"/api/v1/publications/{publication_id}", headers=headers)
+    assert again.status_code == 404
+    created = client.post("/api/v1/publications", json=_body(), headers=headers)
+    managed = client.delete(f"/api/v1/publications/{created.json()['id']}", headers=headers)
+    assert managed.status_code == 409
+    assert managed.json()["error"]["code"] == "publication_managed"
+    assert publisher.deleted_layers == 0
+
+
+def test_unpublish_own_layer_shared_datastore_and_recovery(api) -> None:
+    client, repository, publisher, _geometry = api
+    headers = _auth()
+    created = client.post("/api/v1/publications", json=_body(), headers=headers)
+    publication_id = created.json()["id"]
+    publisher.layers[("ide", "ds_1", "otra")] = {
+        "name": "otra",
+        "nativeName": "otra",
+        "srs": "EPSG:4326",
+    }
+    unpublished = client.post(f"/api/v1/publications/{publication_id}/unpublish", headers=headers)
+    assert unpublished.status_code == 204
+    assert publication_id not in repository.publications
+    assert ("ide", "ds_1", "manzanas_caba") not in publisher.layers
+    assert ("ide", "ds_1") in publisher.datastores
+    assert publisher.deleted_stores == 0
+    again = client.post(f"/api/v1/publications/{publication_id}/unpublish", headers=headers)
+    assert again.status_code == 404
+    publisher.layers.pop(("ide", "ds_1", "otra"))
+    created = client.post("/api/v1/publications", json=_body(), headers=headers)
+    publication_id = created.json()["id"]
+    repository.fail_delete = True
+    partial = client.post(f"/api/v1/publications/{publication_id}/unpublish", headers=headers)
+    assert partial.status_code == 409
+    assert partial.json()["error"]["code"] == "unpublish_incomplete"
+    assert repository.publications[publication_id].last_error_code == "unpublish_pending"
+    assert ("ide", "ds_1", "manzanas_caba") not in publisher.layers
+    recovered = client.post(f"/api/v1/publications/{publication_id}/unpublish", headers=headers)
+    assert recovered.status_code == 204
+    assert publication_id not in repository.publications
+    assert ("ide", "ds_1", "manzanas_caba") not in publisher.layers
+    _seed_external_layer(publisher)
+    linked = client.post("/api/v1/publications/link", json=_link_body(), headers=headers)
+    rejected = client.post(
+        f"/api/v1/publications/{linked.json()['id']}/unpublish",
+        headers=headers,
+    )
+    assert rejected.status_code == 409
+    assert rejected.json()["error"]["code"] == "publication_not_managed"
+    assert ("ide", "externo", "manzanas_ext") in publisher.layers
+    unlinked = client.delete(f"/api/v1/publications/{linked.json()['id']}", headers=headers)
+    assert unlinked.status_code == 204
+    created = client.post("/api/v1/publications", json=_body(), headers=headers)
+    publication_id = created.json()["id"]
+    publisher.layers[("ide", "ds_1", "manzanas_caba")]["nativeName"] = "otra_tabla"
+    blocked = client.post(f"/api/v1/publications/{publication_id}/unpublish", headers=headers)
+    assert blocked.status_code == 409
+    assert blocked.json()["error"]["code"] == "publication_identity_unconfirmed"
+    assert ("ide", "ds_1", "manzanas_caba") in publisher.layers
+    assert STORE_SECRET not in blocked.text
+    assert GEO_SECRET not in blocked.text
+
+
 def test_link_requires_permission_and_maps_rest_failures(api) -> None:
     client, _repository, publisher, _geometry = api
     _seed_external_layer(publisher)
@@ -668,3 +966,82 @@ def test_link_requires_permission_and_maps_rest_failures(api) -> None:
     assert linked.json()["error"]["code"] == "geoserver_unavailable"
     assert publisher.created_layers == 0
     assert publisher.deleted_layers == 0
+
+
+def _published(client) -> int:
+    created = client.post("/api/v1/publications", json=_body(), headers=_auth())
+    assert created.status_code == 201
+    return created.json()["id"]
+
+
+def _service(payload: dict, name: str) -> dict:
+    return next(item for item in payload["items"] if item["service"] == name)
+
+
+def test_ogc_services_report_public_availability(api) -> None:
+    client, _repository, publisher, _geometry = api
+    publication_id = _published(client)
+    response = client.get(f"/api/v1/publications/{publication_id}/services", headers=_auth())
+    assert response.status_code == 200
+    body = response.json()
+    assert body["wms_available"] is True
+    assert body["wfs_available"] is True
+    assert _service(body, "WMS")["status"] == "AVAILABLE"
+    assert _service(body, "WFS")["status"] == "AVAILABLE"
+    assert _service(body, "WMTS")["status"] == "AVAILABLE"
+    ogc = _service(body, "OGC_API_FEATURES")
+    assert ogc["status"] == "AVAILABLE"
+    assert ogc["collection_url"].endswith("ide:manzanas_caba?f=text/html")
+    assert ogc["openapi_url"].endswith("/openapi?f=application/json")
+    assert ogc["documentation_url"].endswith("/openapi?f=text/html")
+    assert "password" not in response.text
+    assert STORE_SECRET not in response.text
+    assert GEO_SECRET not in response.text
+    publisher.wmts_layers = set()
+    publisher.ogc_collections = set()
+    publisher.openapi = False
+    publisher.service_doc = False
+    missing = client.get(f"/api/v1/publications/{publication_id}/services", headers=_auth())
+    missing_body = missing.json()
+    assert _service(missing_body, "WMTS")["status"] == "LAYER_NOT_ANNOUNCED"
+    assert _service(missing_body, "OGC_API_FEATURES")["status"] == "LAYER_NOT_ANNOUNCED"
+    assert _service(missing_body, "OGC_API_FEATURES")["collection_url"] is None
+    assert _service(missing_body, "OGC_API_FEATURES")["openapi_url"] is None
+    publisher.ogc_api = False
+    absent = client.get(f"/api/v1/publications/{publication_id}/services", headers=_auth())
+    assert _service(absent.json(), "OGC_API_FEATURES")["status"] == "UNAVAILABLE"
+    publisher.ogc_api = True
+    publisher.public_bodies["/wms?"] = "<html>unexpected</html>"
+    unexpected = client.get(f"/api/v1/publications/{publication_id}/services", headers=_auth())
+    assert _service(unexpected.json(), "WMS")["status"] == "UNEXPECTED"
+    assert unexpected.json()["wms_available"] is False
+
+
+def test_ogc_services_classify_auth_errors_timeouts_and_foreign_links(api) -> None:
+    client, _repository, publisher, _geometry = api
+    publication_id = _published(client)
+    publisher.public_status["/wms?"] = 401
+    publisher.public_status["/wfs?"] = 403
+    publisher.public_status["/wmts?"] = 503
+    denied = client.get(f"/api/v1/publications/{publication_id}/services", headers=_auth())
+    body = denied.json()
+    assert _service(body, "WMS")["status"] == "UNAUTHORIZED"
+    assert body["wms_available"] is False
+    assert _service(body, "WFS")["status"] == "UNAUTHORIZED"
+    assert _service(body, "WMTS")["status"] == "TEMPORARY_ERROR"
+    publisher.public_status.clear()
+    publisher.foreign_link = True
+    foreign = client.get(f"/api/v1/publications/{publication_id}/services", headers=_auth())
+    assert _service(foreign.json(), "OGC_API_FEATURES")["openapi_url"] is None
+    assert "169.254.169.254" not in foreign.text
+    publisher.down = True
+    down = client.get(f"/api/v1/publications/{publication_id}/services", headers=_auth())
+    assert down.status_code == 200
+    assert _service(down.json(), "WMS")["status"] == "TEMPORARY_ERROR"
+    anonymous = client.get(f"/api/v1/publications/{publication_id}/services")
+    assert anonymous.status_code == 401
+    forbidden = client.get(
+        f"/api/v1/publications/{publication_id}/services",
+        headers=_auth([]),
+    )
+    assert forbidden.status_code == 403

@@ -138,6 +138,7 @@ class DataSourceService:
                 source.credential_reference,
             )
         if _CONNECTION_FIELDS.intersection(changes) and source.is_active:
+            self._reject_exposed(source.id)
             source.is_active = False
         for field, value in changes.items():
             setattr(source, field, value)
@@ -158,6 +159,7 @@ class DataSourceService:
                 source.username,
                 password,
             )
+        self._reject_exposed(source.id)
         previous = source.credential_reference
         stored = self._secrets.put(password)
         source.credential_reference = stored
@@ -205,6 +207,8 @@ class DataSourceService:
         if is_active:
             self._destination(source.host, source.port)
             self._check(source, deactivate=True)
+        elif source.is_active:
+            self._reject_exposed(source.id)
         source.is_active = is_active
         return self._repository.save(source)
 
@@ -291,12 +295,17 @@ class DataSourceService:
                 catalog_role=self._catalog.role_name,
             )
         except PrivilegeRejected as exc:
-            if deactivate and source.is_active:
+            exposed = self._repository.has_publication_for_source(source.id)
+            if deactivate and source.is_active and not exposed:
                 source.is_active = False
                 self._repository.save(source)
             raise DataSourceRejected("catalog_role_forbidden") from exc
         except ConnectivityFailed as exc:
             raise DataSourceRejected("connectivity_failed") from exc
+
+    def _reject_exposed(self, source_id: int) -> None:
+        if self._repository.has_publication_for_source(source_id):
+            raise DataSourceRejected("publication_exposed")
 
     def _require_store(self) -> None:
         try:

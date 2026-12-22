@@ -107,6 +107,12 @@ class DatasetService:
         changes = payload.model_dump(exclude_unset=True)
         if not changes:
             raise DatasetRejected("dataset_status_empty")
+        hides_publication = (
+            payload.status == DatasetStatus.INACTIVE
+            or payload.visibility == DatasetVisibility.PRIVATE
+        )
+        if hides_publication and self._repository.has_publication(dataset.id):
+            raise DatasetRejected("publication_exposed")
         if payload.status is not None:
             dataset.status = payload.status.value
         if payload.visibility is not None:

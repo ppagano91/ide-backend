@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from typing import Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -40,6 +41,15 @@ class GeoserverProbe:
     """Successful catalog check. ``version`` is absent when GeoServer omits it."""
 
     version: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PublicDocument:
+    """Unauthenticated GeoServer response used to judge public OGC availability."""
+
+    status_code: int
+    content_type: str
+    text: str
 
 
 class GeoserverClient(Protocol):
@@ -105,6 +115,16 @@ class GeoserverClient(Protocol):
     ) -> dict[str, str] | None:
         """Return a published feature type, or none when it is absent."""
 
+    def get_layer(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        layer: str,
+    ) -> dict[str, str] | None:
+        """Return a published layer, or none when it is absent."""
+
     def create_feature_type(
         self,
         base_url: str,
@@ -147,6 +167,9 @@ class GeoserverClient(Protocol):
         service: str,
     ) -> bool:
         """Return whether an unauthenticated GetCapabilities lists the layer."""
+
+    def fetch_public(self, url: str, accept: str) -> PublicDocument:
+        """Read one public URL without credentials and without following redirects."""
 
 
 class HttpxGeoserverClient:
@@ -289,6 +312,25 @@ class HttpxGeoserverClient:
             return None
         return _feature_type_fields(self._json(response))
 
+    def get_layer(
+        self,
+        base_url: str,
+        username: str,
+        password: str,
+        workspace: str,
+        layer: str,
+    ) -> dict[str, str] | None:
+        response = self._send(
+            "GET",
+            base_url,
+            f"/rest/layers/{workspace}:{layer}.json",
+            username,
+            password,
+        )
+        if response.status_code == 404:
+            return None
+        return _layer_fields(self._json(response))
+
     def create_feature_type(
         self,
         base_url: str,
@@ -372,6 +414,40 @@ class HttpxGeoserverClient:
             return False
         qualified = f"{workspace}:{layer}"
         return qualified in response.text or f"<Name>{layer}</Name>" in response.text
+
+    def fetch_public(self, url: str, accept: str) -> PublicDocument:
+        parts = urlsplit(url)
+        if (
+            parts.scheme not in {"http", "https"}
+            or parts.hostname is None
+            or parts.username is not None
+            or parts.password is not None
+        ):
+            raise GeoserverUnexpected
+        try:
+            with httpx.Client(
+                timeout=self._timeout,
+                follow_redirects=False,
+                verify=True,
+                transport=self._transport,
+            ) as client:
+                response = client.get(url, headers={"Accept": accept})
+        except httpx.TimeoutException as exc:
+            logger.warning("GeoServer request timed out.")
+            raise GeoserverTimeout from exc
+        except httpx.HTTPError as exc:
+            logger.warning("GeoServer request failed.")
+            raise GeoserverUnavailable from exc
+        if response.is_redirect:
+            logger.warning("GeoServer returned a redirect that was not followed.")
+            raise GeoserverRedirect
+        if len(response.content) > 2_000_000:
+            raise GeoserverUnexpected
+        return PublicDocument(
+            status_code=response.status_code,
+            content_type=response.headers.get("content-type", ""),
+            text=response.text,
+        )
 
     def _get(self, base_url: str, path: str, username: str, password: str) -> object:
         response = self._send("GET", base_url, path, username, password)
@@ -535,6 +611,22 @@ def _feature_type_names(payload: object) -> list[str]:
         elif isinstance(row, str) and row.strip():
             names.append(row.strip())
     return names
+
+
+def _layer_fields(payload: object) -> dict[str, str]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("layer"), dict):
+        raise GeoserverUnexpected
+    layer = payload["layer"]
+    resource = layer.get("resource")
+    resource_name = ""
+    if isinstance(resource, dict):
+        resource_name = str(resource.get("name") or "")
+    elif isinstance(resource, str):
+        resource_name = resource
+    return {
+        "name": str(layer.get("name") or ""),
+        "resource": resource_name,
+    }
 
 
 def _feature_type_fields(payload: object) -> dict[str, str]:

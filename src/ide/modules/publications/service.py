@@ -29,12 +29,15 @@ from ide.modules.publications.names import (
     existing_name,
     remote_name,
 )
+from ide.modules.publications.ogc import AVAILABLE, discover_services
 from ide.modules.publications.repository import PublicationRepository
 from ide.modules.publications.schemas import (
     LayerInspection,
     LayerSummary,
+    OgcServiceResponse,
     PublicationCreate,
     PublicationLink,
+    PublicationResponse,
     PublicationServices,
 )
 from ide.modules.states import (
@@ -53,8 +56,23 @@ class PublicationRejected(Exception):
         super().__init__(code)
 
 
+_COMMUNICATION_ERRORS = {
+    "authentication_failed",
+    "credential_unavailable",
+    "destination_not_allowed",
+    "geoserver_timeout",
+    "geoserver_unavailable",
+    "geoserver_unexpected",
+    "master_key_invalid",
+    "master_key_unavailable",
+    "redirect_not_allowed",
+}
+_MISSING_ERRORS = {"datastore_missing", "layer_missing", "workspace_not_found"}
+_UNPUBLISH_PENDING = "unpublish_pending"
+
+
 class PublicationService:
-    """Validate, publish, and verify one dataset layer."""
+    """Validate, publish, verify, unlink, and unpublish dataset layers."""
 
     def __init__(
         self,
@@ -224,11 +242,49 @@ class PublicationService:
             raise PublicationRejected("not_found")
         return self._repository.list_for_dataset(dataset_id)
 
+    def list_publications(
+        self,
+        *,
+        query: str | None,
+        validation_status: str | None,
+        geoserver_id: int | None,
+        dataset_id: int | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[DatasetPublication], int]:
+        if dataset_id is not None and self._repository.get_dataset(dataset_id) is None:
+            raise PublicationRejected("not_found")
+        if validation_status is not None and validation_status not in {
+            item.value for item in ValidationStatus
+        }:
+            raise PublicationRejected("publication_status_invalid")
+        cleaned = query.strip() if query else None
+        return self._repository.list_publications(
+            query=cleaned or None,
+            validation_status=validation_status,
+            geoserver_id=geoserver_id,
+            dataset_id=dataset_id,
+            limit=limit,
+            offset=offset,
+        )
+
     def get(self, publication_id: int) -> DatasetPublication:
         publication = self._repository.get(publication_id)
         if publication is None:
             raise PublicationRejected("publication_not_found")
         return publication
+
+    def present(self, publication: DatasetPublication) -> PublicationResponse:
+        dataset = self._repository.get_dataset(publication.dataset_id)
+        instance = self._repository.get_instance(publication.geoserver_id)
+        payload = PublicationResponse.model_validate(publication)
+        return payload.model_copy(
+            update={
+                "dataset_code": None if dataset is None else dataset.code,
+                "dataset_name": None if dataset is None else getattr(dataset, "name", None),
+                "geoserver_name": None if instance is None else instance.name,
+            }
+        )
 
     def publish(self, payload: PublicationCreate) -> DatasetPublication:
         dataset = self._repository.get_dataset(payload.dataset_id)
@@ -374,20 +430,75 @@ class PublicationService:
             raise PublicationRejected("geoserver_not_found")
         base_url, username, password = self._geoserver_auth(instance)
         try:
-            self._confirm_layer(publication, base_url, username, password)
+            self._inspect_publication(publication, base_url, username, password)
         except PublicationRejected as exc:
             publication.last_checked_at = datetime.now(UTC)
             publication.last_error_code = exc.code
-            if publication.validation_status != ValidationStatus.VALID.value:
-                publication.validation_status = ValidationStatus.ERROR.value
+            if exc.code not in _COMMUNICATION_ERRORS:
+                publication.validation_status = (
+                    ValidationStatus.NOT_FOUND.value
+                    if exc.code in _MISSING_ERRORS
+                    else ValidationStatus.ERROR.value
+                )
+                publication.is_active = False
             self._repository.save(publication)
             raise
         now = datetime.now(UTC)
         publication.validation_status = ValidationStatus.VALID.value
+        publication.is_active = True
         publication.last_checked_at = now
         publication.last_verified_at = now
         publication.last_error_code = None
         return self._repository.save(publication)
+
+    def unlink(self, publication_id: int) -> None:
+        publication = self.get(publication_id)
+        if publication.layer_managed:
+            raise PublicationRejected("publication_managed")
+        self._repository.delete(publication)
+
+    def unpublish(self, publication_id: int) -> None:
+        publication = self.get(publication_id)
+        if not publication.layer_managed:
+            raise PublicationRejected("publication_not_managed")
+        if not publication.datastore_name or not publication.feature_type_name:
+            raise PublicationRejected("publication_not_ready")
+        instance = self._repository.get_instance(publication.geoserver_id)
+        if instance is None:
+            raise PublicationRejected("geoserver_not_found")
+        base_url, username, password = self._geoserver_auth(instance)
+        pending = publication.last_error_code == _UNPUBLISH_PENDING
+        remote = self._read_remote(publication, base_url, username, password)
+        if remote.feature is None and remote.layer is None:
+            self._finish_unpublish(publication, base_url, username, password, remote)
+            return
+        self._assert_owned_identity(publication, remote)
+        if not pending:
+            publication.last_error_code = _UNPUBLISH_PENDING
+            publication.is_active = False
+            publication.last_checked_at = datetime.now(UTC)
+            self._repository.save(publication)
+        try:
+            self._client.delete_feature_type(
+                base_url,
+                username,
+                password,
+                publication.workspace_name,
+                publication.datastore_name,
+                publication.feature_type_name,
+            )
+        except (
+            GeoserverAuthFailed,
+            GeoserverRedirect,
+            GeoserverTimeout,
+            GeoserverUnavailable,
+            GeoserverUnexpected,
+        ) as exc:
+            raise self._remote_error(exc) from exc
+        confirmed = self._read_remote(publication, base_url, username, password)
+        if confirmed.feature is not None or confirmed.layer is not None:
+            raise PublicationRejected("unpublish_incomplete")
+        self._finish_unpublish(publication, base_url, username, password, confirmed)
 
     def services(self, publication_id: int) -> PublicationServices:
         publication = self.get(publication_id)
@@ -398,30 +509,23 @@ class PublicationService:
             raise PublicationRejected("geoserver_not_found")
         base_url = self._authorized_geoserver(instance.base_url)
         qualified = f"{publication.workspace_name}:{publication.layer_name}"
-        wms = f"{base_url}/{publication.workspace_name}/wms?service=WMS&request=GetCapabilities"
-        wfs = f"{base_url}/{publication.workspace_name}/wfs?service=WFS&request=GetCapabilities"
-        try:
-            wms_ok = self._client.service_lists_layer(
-                base_url,
-                publication.workspace_name,
-                publication.layer_name,
-                "WMS",
-            )
-            wfs_ok = self._client.service_lists_layer(
-                base_url,
-                publication.workspace_name,
-                publication.layer_name,
-                "WFS",
-            )
-        except (GeoserverTimeout, GeoserverUnavailable, GeoserverRedirect, GeoserverUnexpected):
-            wms_ok = False
-            wfs_ok = False
+        items = discover_services(
+            self._client,
+            base_url,
+            publication.workspace_name,
+            publication.layer_name,
+        )
+        wms = _service_item(items, "WMS")
+        wfs = _service_item(items, "WFS")
         return PublicationServices(
             qualified_name=qualified,
-            wms_url=wms,
-            wfs_url=wfs,
-            wms_available=wms_ok,
-            wfs_available=wfs_ok,
+            wms_url=wms.capabilities_url
+            or f"{base_url}/{publication.workspace_name}/wms?service=WMS&request=GetCapabilities",
+            wfs_url=wfs.capabilities_url
+            or f"{base_url}/{publication.workspace_name}/wfs?service=WFS&request=GetCapabilities",
+            wms_available=wms.status == AVAILABLE,
+            wfs_available=wfs.status == AVAILABLE,
+            items=items,
         )
 
     def _eligible(self, dataset: object) -> None:
@@ -591,17 +695,67 @@ class PublicationService:
         username: str,
         password: str,
     ) -> None:
+        self._inspect_publication(publication, base_url, username, password)
+
+    def _inspect_publication(
+        self,
+        publication: DatasetPublication,
+        base_url: str,
+        username: str,
+        password: str,
+    ) -> None:
+        remote = self._read_remote(publication, base_url, username, password)
+        if not remote.workspace:
+            raise PublicationRejected("workspace_not_found")
+        if remote.datastore is None:
+            raise PublicationRejected("datastore_missing")
+        if remote.feature is None or remote.layer is None:
+            raise PublicationRejected("layer_missing")
+        self._assert_recorded_identity(publication, remote)
+
+    def _read_remote(
+        self,
+        publication: DatasetPublication,
+        base_url: str,
+        username: str,
+        password: str,
+    ) -> _RemotePublication:
         if not publication.datastore_name or not publication.feature_type_name:
             raise PublicationRejected("publication_not_ready")
         try:
-            current = self._client.get_feature_type(
+            workspace = self._client.workspace_exists(
                 base_url,
                 username,
                 password,
                 publication.workspace_name,
-                publication.datastore_name,
-                publication.feature_type_name,
             )
+            datastore = None
+            feature = None
+            layer = None
+            if workspace:
+                datastore = self._client.get_datastore(
+                    base_url,
+                    username,
+                    password,
+                    publication.workspace_name,
+                    publication.datastore_name,
+                )
+                if datastore is not None:
+                    feature = self._client.get_feature_type(
+                        base_url,
+                        username,
+                        password,
+                        publication.workspace_name,
+                        publication.datastore_name,
+                        publication.feature_type_name,
+                    )
+                layer = self._client.get_layer(
+                    base_url,
+                    username,
+                    password,
+                    publication.workspace_name,
+                    publication.layer_name,
+                )
         except (
             GeoserverAuthFailed,
             GeoserverRedirect,
@@ -610,12 +764,119 @@ class PublicationService:
             GeoserverUnexpected,
         ) as exc:
             raise self._remote_error(exc) from exc
-        if current is None:
-            raise PublicationRejected("layer_missing")
-        if current.get("srs"):
-            code = _srs_code(current["srs"])
+        return _RemotePublication(workspace, datastore, feature, layer)
+
+    def _assert_recorded_identity(
+        self,
+        publication: DatasetPublication,
+        remote: _RemotePublication,
+    ) -> None:
+        feature = remote.feature or {}
+        layer = remote.layer or {}
+        feature_name = feature.get("name") or ""
+        if feature_name and feature_name != publication.feature_type_name:
+            raise PublicationRejected("publication_inconsistent")
+        native = feature.get("nativeName") or ""
+        if publication.native_name and native != publication.native_name:
+            raise PublicationRejected("publication_inconsistent")
+        if publication.native_srid is not None:
+            code = _srs_code(feature.get("srs") or "")
             if code != publication.native_srid:
-                raise PublicationRejected("srid_invalid")
+                raise PublicationRejected("srid_mismatch")
+        layer_name = layer.get("name") or ""
+        qualified = f"{publication.workspace_name}:{publication.layer_name}"
+        if layer_name and layer_name not in {publication.layer_name, qualified}:
+            raise PublicationRejected("publication_inconsistent")
+        resource = layer.get("resource") or ""
+        accepted = {
+            publication.layer_name,
+            qualified,
+            publication.feature_type_name or "",
+            f"{publication.workspace_name}:{publication.feature_type_name}",
+        }
+        suffix = f":{publication.layer_name}"
+        if resource and resource not in accepted and not resource.endswith(suffix):
+            raise PublicationRejected("publication_inconsistent")
+
+    def _assert_owned_identity(
+        self,
+        publication: DatasetPublication,
+        remote: _RemotePublication,
+    ) -> None:
+        if not remote.workspace or remote.datastore is None:
+            raise PublicationRejected("publication_identity_unconfirmed")
+        if remote.feature is None or remote.layer is None:
+            raise PublicationRejected("publication_identity_unconfirmed")
+        try:
+            self._assert_recorded_identity(publication, remote)
+        except PublicationRejected as exc:
+            raise PublicationRejected("publication_identity_unconfirmed") from exc
+
+    def _finish_unpublish(
+        self,
+        publication: DatasetPublication,
+        base_url: str,
+        username: str,
+        password: str,
+        remote: _RemotePublication,
+    ) -> None:
+        if publication.datastore_managed and publication.datastore_name and remote.datastore:
+            shared = self._repository.count_datastore(
+                publication.geoserver_id,
+                publication.workspace_name,
+                publication.datastore_name,
+            )
+            if shared <= 1:
+                try:
+                    remaining = self._client.list_feature_types(
+                        base_url,
+                        username,
+                        password,
+                        publication.workspace_name,
+                        publication.datastore_name,
+                    )
+                except (
+                    GeoserverAuthFailed,
+                    GeoserverRedirect,
+                    GeoserverTimeout,
+                    GeoserverUnavailable,
+                    GeoserverUnexpected,
+                ) as exc:
+                    publication.last_error_code = _UNPUBLISH_PENDING
+                    publication.is_active = False
+                    publication.last_checked_at = datetime.now(UTC)
+                    self._repository.save(publication)
+                    raise self._remote_error(exc) from exc
+                if not remaining:
+                    try:
+                        self._client.delete_datastore(
+                            base_url,
+                            username,
+                            password,
+                            publication.workspace_name,
+                            publication.datastore_name,
+                        )
+                    except (
+                        GeoserverAuthFailed,
+                        GeoserverRedirect,
+                        GeoserverTimeout,
+                        GeoserverUnavailable,
+                        GeoserverUnexpected,
+                    ) as exc:
+                        publication.last_error_code = _UNPUBLISH_PENDING
+                        publication.is_active = False
+                        publication.last_checked_at = datetime.now(UTC)
+                        self._repository.save(publication)
+                        raise self._remote_error(exc) from exc
+        try:
+            self._repository.delete(publication)
+        except Exception:
+            publication.last_error_code = _UNPUBLISH_PENDING
+            publication.is_active = False
+            publication.last_checked_at = datetime.now(UTC)
+            with contextlib.suppress(Exception):
+                self._repository.save(publication)
+            raise PublicationRejected("unpublish_incomplete") from None
 
     def _compensate(
         self,
@@ -843,6 +1104,29 @@ class PublicationService:
         if isinstance(exc, GeoserverUnavailable):
             return PublicationRejected("geoserver_unavailable")
         return PublicationRejected("geoserver_unexpected")
+
+
+class _RemotePublication:
+    """Remote objects read before a verification or an unpublish."""
+
+    def __init__(
+        self,
+        workspace: bool,
+        datastore: dict[str, str] | None,
+        feature: dict[str, str] | None,
+        layer: dict[str, str] | None,
+    ) -> None:
+        self.workspace = workspace
+        self.datastore = datastore
+        self.feature = feature
+        self.layer = layer
+
+
+def _service_item(items: list[OgcServiceResponse], service: str) -> OgcServiceResponse:
+    for item in items:
+        if item.service == service:
+            return item
+    return OgcServiceResponse(service=service, status="UNEXPECTED")
 
 
 def _store_port(value: str) -> int | None:
