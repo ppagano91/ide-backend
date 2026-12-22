@@ -65,6 +65,7 @@ def test_openapi_document_is_generated(client) -> None:
         "/api/v1/publications/{publication_id}/verify",
         "/api/v1/publications/{publication_id}/services",
         "/api/v1/publications/{publication_id}/unpublish",
+        "/api/v1/viewer/layers",
     }
     health = document["paths"]["/health"]["get"]
     identity = document["paths"]["/api/v1/auth/me"]["get"]
@@ -76,6 +77,7 @@ def test_openapi_document_is_generated(client) -> None:
         "/api/v1/auth/callback",
         "/api/v1/auth/session",
         "/api/v1/auth/logout",
+        "/api/v1/viewer/layers",
     ):
         for operation in document["paths"][public_path].values():
             if isinstance(operation, dict) and "operationId" in operation:

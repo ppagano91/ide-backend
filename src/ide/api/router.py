@@ -10,6 +10,7 @@ from ide.modules.data_sources.router import router as data_source_router
 from ide.modules.datasets.router import router as dataset_router
 from ide.modules.geoserver.router import router as geoserver_router
 from ide.modules.publications.router import router as publication_router
+from ide.modules.publications.viewer_router import router as viewer_router
 
 
 def build_api_router() -> APIRouter:
@@ -23,4 +24,5 @@ def build_api_router() -> APIRouter:
     router.include_router(access_router)
     router.include_router(geoserver_router)
     router.include_router(publication_router)
+    router.include_router(viewer_router)
     return router

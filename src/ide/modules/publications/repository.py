@@ -7,6 +7,7 @@ from ide.modules.data_resources.models import DataResource
 from ide.modules.data_sources.models import DataSource, DataSourceSchema
 from ide.modules.datasets.models import Dataset
 from ide.modules.geoserver.models import DatasetPublication, GeoserverInstance
+from ide.modules.states import DatasetStatus, DatasetVisibility, ValidationStatus
 
 
 class PublicationRepository:
@@ -66,6 +67,36 @@ class PublicationRepository:
             )
             .where(DatasetPublication.id == publication_id)
         )
+
+    def list_viewer_candidates(self) -> list[DatasetPublication]:
+        """Return publications that pass catalog visibility rules.
+
+        Public WMS access is confirmed separately. This query does not call GeoServer.
+        """
+        rows = self._session.scalars(
+            select(DatasetPublication)
+            .join(DatasetPublication.dataset)
+            .join(Dataset.resource)
+            .join(DataResource.source)
+            .join(DatasetPublication.geoserver)
+            .options(
+                joinedload(DatasetPublication.dataset)
+                .joinedload(Dataset.resource)
+                .joinedload(DataResource.source),
+                joinedload(DatasetPublication.geoserver),
+            )
+            .where(
+                Dataset.status == DatasetStatus.ACTIVE.value,
+                Dataset.visibility == DatasetVisibility.PUBLIC.value,
+                DatasetPublication.is_active.is_(True),
+                DatasetPublication.validation_status == ValidationStatus.VALID.value,
+                DataResource.is_active.is_(True),
+                DataSource.is_active.is_(True),
+                GeoserverInstance.is_active.is_(True),
+            )
+            .order_by(Dataset.name, DatasetPublication.id)
+        ).unique()
+        return list(rows)
 
     def list_publications(
         self,

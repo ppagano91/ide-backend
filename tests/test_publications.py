@@ -58,6 +58,33 @@ class MemoryPublicationRepository:
     def get(self, publication_id: int) -> DatasetPublication | None:
         return self.publications.get(publication_id)
 
+    def list_viewer_candidates(self) -> list[DatasetPublication]:
+        rows = []
+        for publication in self.publications.values():
+            dataset = self.datasets.get(publication.dataset_id)
+            instance = self.instances.get(publication.geoserver_id)
+            if dataset is None or instance is None:
+                continue
+            resource = dataset.resource
+            source = resource.source
+            if (
+                dataset.status == "ACTIVE"
+                and dataset.visibility == "PUBLIC"
+                and publication.is_active
+                and publication.validation_status == "VALID"
+                and resource.is_active
+                and source.is_active
+                and instance.is_active
+            ):
+                rows.append(publication)
+        rows.sort(
+            key=lambda row: (
+                self.datasets[row.dataset_id].name,
+                row.id,
+            )
+        )
+        return rows
+
     def list_publications(
         self,
         *,
@@ -192,6 +219,8 @@ class FakePublisher:
         self.public_status: dict[str, int] = {}
         self.public_bodies: dict[str, str] = {}
         self.foreign_link = False
+        self.wms_srs = {"EPSG:3857"}
+        self.public_calls = 0
 
     def probe(self, base_url: str, username: str, password: str) -> GeoserverProbe:
         del base_url, username, password
@@ -290,6 +319,7 @@ class FakePublisher:
 
     def fetch_public(self, url: str, accept: str) -> PublicDocument:
         self._ready()
+        self.public_calls += 1
         for marker, status in self.public_status.items():
             if marker in url:
                 return PublicDocument(status, "text/plain", "denied")
@@ -301,8 +331,12 @@ class FakePublisher:
                 500, "application/json", '{"title":"No acceptable representation"}'
             )
         if "/wms?" in url or "/wfs?" in url:
-            names = "".join(f"<Name>{name}</Name>" for _, _, name in self.layers)
-            return PublicDocument(200, "application/xml", f"<Capabilities>{names}</Capabilities>")
+            crs = "".join(f"<SRS>{code}</SRS>" for code in sorted(self.wms_srs))
+            names = "".join(f"<Layer><Name>{name}</Name></Layer>" for _, _, name in self.layers)
+            body = (
+                f"<Capabilities><Capability><Layer>{crs}{names}</Layer></Capability></Capabilities>"
+            )
+            return PublicDocument(200, "application/xml", body)
         if "/gwc/service/wmts" in url:
             listed = self.wmts_layers
             if listed is None:
@@ -430,6 +464,7 @@ def _dataset(**overrides: object) -> SimpleNamespace:
         id=4,
         code="manzanas_caba",
         name="Manzanas de CABA",
+        description=None,
         status="ACTIVE",
         visibility="PUBLIC",
         resource=resource,

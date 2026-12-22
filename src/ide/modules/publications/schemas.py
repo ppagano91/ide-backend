@@ -181,3 +181,24 @@ class PublicationServices(BaseModel):
     wms_available: bool
     wfs_available: bool
     items: list[OgcServiceResponse]
+
+
+class ViewerLayerResponse(BaseModel):
+    """One public WMS layer the anonymous viewer may request."""
+
+    id: int
+    dataset_id: int
+    dataset_title: str
+    description: str | None = None
+    workspace: str
+    layer_name: str
+    qualified_name: str
+    wms_url: str
+    crs: str
+    crs_supported: bool
+
+
+class ViewerLayerPage(BaseModel):
+    """Public viewer catalog. Administrative publication fields are omitted."""
+
+    items: list[ViewerLayerResponse]

@@ -8,6 +8,7 @@ only when they stay on the authorized GeoServer origin.
 from __future__ import annotations
 
 import json
+import time
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree
 
@@ -44,6 +45,55 @@ def discover_instance_access(client: GeoserverClient, base_url: str) -> dict[str
         ),
         "openapi_url": None if ogc["openapi_url"] is None else str(ogc["openapi_url"]),
     }
+
+
+VIEWER_CRS = "EPSG:3857"
+_WMS_CACHE_SECONDS = 30.0
+_wms_cache: dict[str, tuple[float, dict[str, bool] | str]] = {}
+
+
+def clear_wms_catalog_cache() -> None:
+    """Drop cached public WMS capability reads. Tests use this between cases."""
+    _wms_cache.clear()
+
+
+def wms_capabilities_url(base_url: str, workspace: str) -> str:
+    """Return the unauthenticated WMS GetCapabilities URL for one workspace."""
+    return f"{base_url}/{workspace}/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetCapabilities"
+
+
+def wms_service_url(base_url: str, workspace: str) -> str:
+    """Return the browser WMS endpoint without GetMap parameters."""
+    return f"{base_url}/{workspace}/wms"
+
+
+def read_wms_offers(
+    client: GeoserverClient,
+    capabilities_url: str,
+) -> tuple[dict[str, bool] | None, str | None]:
+    """Return announced layers and whether each one inherits EPSG:3857.
+
+    The result is cached briefly so the public catalog does not poll GeoServer
+    on every viewer load. Administrative credentials are not used.
+    """
+    cached = _wms_cache.get(capabilities_url)
+    now = time.monotonic()
+    if cached is not None and now - cached[0] < _WMS_CACHE_SECONDS:
+        payload = cached[1]
+        if isinstance(payload, str):
+            return None, payload
+        return payload, None
+    document, status = _read(client, capabilities_url, _XML)
+    if status is not None:
+        _wms_cache[capabilities_url] = (now, status)
+        return None, status
+    assert document is not None
+    offers = _wms_offers(document.text)
+    if offers is None:
+        _wms_cache[capabilities_url] = (now, UNEXPECTED)
+        return None, UNEXPECTED
+    _wms_cache[capabilities_url] = (now, offers)
+    return offers, None
 
 
 def discover_services(
@@ -433,6 +483,63 @@ def _read(
     if document.status_code != 200:
         return None, UNEXPECTED
     return document, None
+
+
+def _wms_offers(text: str) -> dict[str, bool] | None:
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError:
+        return None
+    if "Capabilities" not in root.tag.rsplit("}", 1)[-1]:
+        return None
+    offers: dict[str, bool] = {}
+    capability = _child(root, "Capability")
+    start = capability if capability is not None else root
+    for layer in _children(start, "Layer"):
+        _collect_wms_offers(layer, set(), offers)
+    return offers
+
+
+def _collect_wms_offers(
+    layer: ElementTree.Element,
+    inherited: set[str],
+    offers: dict[str, bool],
+) -> None:
+    crs = set(inherited)
+    crs.update(_direct_crs(layer))
+    name = _child_text(layer, "Name")
+    if name:
+        offers[name] = VIEWER_CRS in crs
+    for child in _children(layer, "Layer"):
+        _collect_wms_offers(child, crs, offers)
+
+
+def _direct_crs(layer: ElementTree.Element) -> set[str]:
+    values: set[str] = set()
+    for child in list(layer):
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag in {"SRS", "CRS"} and child.text and child.text.strip():
+            values.add(child.text.strip())
+    return values
+
+
+def _child(element: ElementTree.Element, name: str) -> ElementTree.Element | None:
+    for child in list(element):
+        if child.tag.rsplit("}", 1)[-1] == name:
+            return child
+    return None
+
+
+def _children(element: ElementTree.Element, name: str) -> list[ElementTree.Element]:
+    return [child for child in list(element) if child.tag.rsplit("}", 1)[-1] == name]
+
+
+def _child_text(element: ElementTree.Element, name: str) -> str | None:
+    child = _child(element, name)
+    if child is None or child.text is None:
+        return None
+    text = child.text.strip()
+    return text or None
 
 
 def _xml_values(text: str, tags: set[str]) -> set[str] | None:

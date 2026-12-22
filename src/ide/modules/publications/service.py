@@ -29,7 +29,16 @@ from ide.modules.publications.names import (
     existing_name,
     remote_name,
 )
-from ide.modules.publications.ogc import AVAILABLE, discover_services
+from ide.modules.publications.ogc import (
+    AVAILABLE,
+    TEMPORARY_ERROR,
+    UNAVAILABLE,
+    VIEWER_CRS,
+    discover_services,
+    read_wms_offers,
+    wms_capabilities_url,
+    wms_service_url,
+)
 from ide.modules.publications.repository import PublicationRepository
 from ide.modules.publications.schemas import (
     LayerInspection,
@@ -39,6 +48,7 @@ from ide.modules.publications.schemas import (
     PublicationLink,
     PublicationResponse,
     PublicationServices,
+    ViewerLayerResponse,
 )
 from ide.modules.states import (
     AvailabilityStatus,
@@ -241,6 +251,73 @@ class PublicationService:
         if self._repository.get_dataset(dataset_id) is None:
             raise PublicationRejected("not_found")
         return self._repository.list_for_dataset(dataset_id)
+
+    def list_viewer_layers(self) -> list[ViewerLayerResponse]:
+        """Return public WMS layers for the anonymous viewer.
+
+        Catalog rules come from PostgreSQL. WMS availability is confirmed with
+        unauthenticated GetCapabilities, grouped by workspace and cached briefly.
+        VALID alone does not include a layer.
+        """
+        candidates = self._repository.list_viewer_candidates()
+        offers: dict[tuple[str, str], dict[str, bool] | str] = {}
+        items: list[ViewerLayerResponse] = []
+        temporary_failures = 0
+        checked_workspaces = 0
+        for publication in candidates:
+            dataset = self._repository.get_dataset(publication.dataset_id)
+            instance = self._repository.get_instance(publication.geoserver_id)
+            if dataset is None or instance is None:
+                continue
+            try:
+                base_url = self._authorized_geoserver(instance.base_url)
+            except PublicationRejected:
+                continue
+            key = (base_url, publication.workspace_name)
+            if key not in offers:
+                checked_workspaces += 1
+                found, status = read_wms_offers(
+                    self._client,
+                    wms_capabilities_url(base_url, publication.workspace_name),
+                )
+                if found is None:
+                    offers[key] = status or TEMPORARY_ERROR
+                    if offers[key] in {TEMPORARY_ERROR, UNAVAILABLE}:
+                        temporary_failures += 1
+                else:
+                    offers[key] = found
+            workspace_offers = offers[key]
+            if isinstance(workspace_offers, str):
+                continue
+            qualified = f"{publication.workspace_name}:{publication.layer_name}"
+            supported = workspace_offers.get(qualified)
+            if supported is None:
+                supported = workspace_offers.get(publication.layer_name)
+            if supported is None:
+                continue
+            description = dataset.description.strip() if dataset.description else None
+            items.append(
+                ViewerLayerResponse(
+                    id=publication.id,
+                    dataset_id=dataset.id,
+                    dataset_title=dataset.name,
+                    description=description or None,
+                    workspace=publication.workspace_name,
+                    layer_name=publication.layer_name,
+                    qualified_name=qualified,
+                    wms_url=wms_service_url(base_url, publication.workspace_name),
+                    crs=VIEWER_CRS,
+                    crs_supported=supported,
+                )
+            )
+        if (
+            candidates
+            and not items
+            and temporary_failures
+            and temporary_failures == checked_workspaces
+        ):
+            raise PublicationRejected("viewer_wms_unavailable")
+        return items
 
     def list_publications(
         self,
