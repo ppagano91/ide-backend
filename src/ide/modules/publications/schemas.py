@@ -198,6 +198,9 @@ class ViewerLayerResponse(BaseModel):
     crs_supported: bool
     queryable: bool
     info_formats: list[str]
+    legend_url: str | None = None
+    extent: list[float] | None = None
+    extent_crs: str | None = None
 
 
 class ViewerLayerPage(BaseModel):

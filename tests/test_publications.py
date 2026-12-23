@@ -222,6 +222,12 @@ class FakePublisher:
         self.wms_srs = {"EPSG:3857"}
         self.wms_queryable = True
         self.wms_info_formats = ["application/json"]
+        self.wms_legend = True
+        self.wms_legend_graphic = True
+        self.wms_legend_href: str | None = None
+        self.wms_extent = True
+        self.wms_extent_crs = "EPSG:4326"
+        self.wms_latlon = True
         self.public_calls = 0
 
     def probe(self, base_url: str, username: str, password: str) -> GeoserverProbe:
@@ -319,6 +325,38 @@ class FakePublisher:
             name == layer and item_workspace == workspace for item_workspace, _, name in self.layers
         )
 
+    def _wms_layer_xml(self, name: str, queryable: str) -> str:
+        extent = ""
+        if self.wms_extent:
+            if self.wms_latlon:
+                extent += (
+                    '<LatLonBoundingBox minx="-58.53" miny="-34.71" maxx="-58.33" maxy="-34.52"/>'
+                )
+            if self.wms_extent_crs == "EPSG:3857":
+                extent += (
+                    '<BoundingBox SRS="EPSG:3857" minx="-6515000" miny="-4118000" '
+                    'maxx="-6493000" maxy="-4092000"/>'
+                )
+            elif not self.wms_latlon:
+                extent += (
+                    f'<BoundingBox SRS="{self.wms_extent_crs}" minx="-58.53" miny="-34.71" '
+                    'maxx="-58.33" maxy="-34.52"/>'
+                )
+        legend = ""
+        if self.wms_legend:
+            href = self.wms_legend_href or (
+                "http://203.0.113.20:8080/geoserver/ide/wms?request=GetLegendGraphic"
+                f"&amp;version=1.1.1&amp;format=image%2Fpng&amp;layer={name}"
+            )
+            legend = (
+                '<Style><Name>default</Name><LegendURL width="20" height="20">'
+                "<Format>image/png</Format>"
+                '<OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" '
+                f'xlink:href="{href}"/>'
+                "</LegendURL></Style>"
+            )
+        return f'<Layer queryable="{queryable}"><Name>{name}</Name>{extent}{legend}</Layer>'
+
     def fetch_public(self, url: str, accept: str) -> PublicDocument:
         self._ready()
         self.public_calls += 1
@@ -335,14 +373,19 @@ class FakePublisher:
         if "/wms?" in url or "/wfs?" in url:
             crs = "".join(f"<SRS>{code}</SRS>" for code in sorted(self.wms_srs))
             queryable = "1" if self.wms_queryable else "0"
-            names = "".join(
-                f'<Layer queryable="{queryable}"><Name>{name}</Name></Layer>'
-                for _, _, name in self.layers
-            )
+            names = "".join(self._wms_layer_xml(name, queryable) for _, _, name in self.layers)
             formats = "".join(f"<Format>{item}</Format>" for item in self.wms_info_formats)
+            legend = (
+                "<GetLegendGraphic><Format>image/png</Format></GetLegendGraphic>"
+                if self.wms_legend_graphic
+                else ""
+            )
             body = (
                 "<Capabilities><Capability>"
-                f"<Request><GetFeatureInfo>{formats}</GetFeatureInfo></Request>"
+                "<Request>"
+                f"<GetFeatureInfo>{formats}</GetFeatureInfo>"
+                f"{legend}"
+                "</Request>"
                 f"<Layer>{crs}{names}</Layer>"
                 "</Capability></Capabilities>"
             )

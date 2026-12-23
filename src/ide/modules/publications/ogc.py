@@ -8,9 +8,10 @@ only when they stay on the authorized GeoServer origin.
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import dataclass
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree
 
 from ide.modules.geoserver.client import (
@@ -51,6 +52,11 @@ def discover_instance_access(client: GeoserverClient, base_url: str) -> dict[str
 VIEWER_CRS = "EPSG:3857"
 INFO_FORMAT_JSON = "application/json"
 _WMS_CACHE_SECONDS = 30.0
+_XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
+_GEOGRAPHIC_CRS = {"EPSG:4326", "CRS:84", "EPSG:4269", "CRS:83"}
+_MERCATOR_CRS = {"EPSG:3857", "EPSG:900913", "EPSG:102100", "EPSG:102113", "EPSG:3785"}
+_MERCATOR_LIMIT = 20037508.342789244
+_MAX_LEGEND_URL = 2048
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +65,9 @@ class WmsLayerOffer:
 
     crs_supported: bool
     queryable: bool
+    legend_url: str | None = None
+    extent: tuple[float, float, float, float] | None = None
+    extent_crs: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,8 +99,9 @@ def wms_service_url(base_url: str, workspace: str) -> str:
 def read_wms_offers(
     client: GeoserverClient,
     capabilities_url: str,
+    base_url: str | None = None,
 ) -> tuple[WmsCatalog | None, str | None]:
-    """Return announced layers, query flags, and GetFeatureInfo formats.
+    """Return announced layers, query flags, legends, extents, and GetFeatureInfo formats.
 
     The result is cached briefly so the public catalog does not poll GeoServer
     on every viewer load. Administrative credentials are not used.
@@ -108,7 +118,7 @@ def read_wms_offers(
         _wms_cache[capabilities_url] = (now, status)
         return None, status
     assert document is not None
-    offers = _wms_offers(document.text)
+    offers = _wms_offers(document.text, capabilities_url, base_url or capabilities_url)
     if offers is None:
         _wms_cache[capabilities_url] = (now, UNEXPECTED)
         return None, UNEXPECTED
@@ -505,7 +515,7 @@ def _read(
     return document, None
 
 
-def _wms_offers(text: str) -> WmsCatalog | None:
+def _wms_offers(text: str, capabilities_url: str, base_url: str) -> WmsCatalog | None:
     try:
         root = ElementTree.fromstring(text)
     except ElementTree.ParseError:
@@ -515,8 +525,20 @@ def _wms_offers(text: str) -> WmsCatalog | None:
     offers: dict[str, WmsLayerOffer] = {}
     capability = _child(root, "Capability")
     start = capability if capability is not None else root
+    legend_graphic = _legend_graphic_advertised(capability)
+    service_url = _wms_get_url(capability, capabilities_url, base_url)
     for layer in _children(start, "Layer"):
-        _collect_wms_offers(layer, set(), False, offers)
+        _collect_wms_offers(
+            layer,
+            set(),
+            False,
+            None,
+            offers,
+            capabilities_url,
+            base_url,
+            service_url,
+            legend_graphic,
+        )
     return WmsCatalog(layers=offers, info_formats=_info_formats(capability))
 
 
@@ -524,16 +546,45 @@ def _collect_wms_offers(
     layer: ElementTree.Element,
     inherited: set[str],
     inherited_queryable: bool,
+    inherited_extent: tuple[tuple[float, float, float, float], str] | None,
     offers: dict[str, WmsLayerOffer],
+    capabilities_url: str,
+    base_url: str,
+    service_url: str,
+    legend_graphic: bool,
 ) -> None:
     crs = set(inherited)
     crs.update(_direct_crs(layer))
     queryable = _queryable(layer, inherited_queryable)
+    extent = _layer_extent(layer) or inherited_extent
     name = _child_text(layer, "Name")
     if name:
-        offers[name] = WmsLayerOffer(crs_supported=VIEWER_CRS in crs, queryable=queryable)
+        offers[name] = WmsLayerOffer(
+            crs_supported=VIEWER_CRS in crs,
+            queryable=queryable,
+            legend_url=_legend_url(
+                layer,
+                name,
+                capabilities_url,
+                base_url,
+                service_url,
+                legend_graphic,
+            ),
+            extent=None if extent is None else extent[0],
+            extent_crs=None if extent is None else extent[1],
+        )
     for child in _children(layer, "Layer"):
-        _collect_wms_offers(child, crs, queryable, offers)
+        _collect_wms_offers(
+            child,
+            crs,
+            queryable,
+            extent,
+            offers,
+            capabilities_url,
+            base_url,
+            service_url,
+            legend_graphic,
+        )
 
 
 def _queryable(layer: ElementTree.Element, inherited: bool) -> bool:
@@ -557,6 +608,203 @@ def _info_formats(capability: ElementTree.Element | None) -> tuple[str, ...]:
         if child.text and child.text.strip():
             formats.append(child.text.strip())
     return tuple(formats)
+
+
+def _legend_graphic_advertised(capability: ElementTree.Element | None) -> bool:
+    if capability is None:
+        return False
+    request = _child(capability, "Request")
+    return request is not None and _child(request, "GetLegendGraphic") is not None
+
+
+def _wms_get_url(
+    capability: ElementTree.Element | None,
+    capabilities_url: str,
+    base_url: str,
+) -> str:
+    fallback = capabilities_url.split("?", 1)[0]
+    if capability is None:
+        return fallback
+    request = _child(capability, "Request")
+    if request is None:
+        return fallback
+    for operation in ("GetMap", "GetLegendGraphic", "GetCapabilities"):
+        node = _child(request, operation)
+        href = _online_href(node) if node is not None else None
+        if href is None:
+            continue
+        authorized = authorize_announced_url(base_url, href, capabilities_url)
+        if authorized is not None:
+            return authorized.split("?", 1)[0]
+    return fallback
+
+
+def _legend_url(
+    layer: ElementTree.Element,
+    name: str,
+    capabilities_url: str,
+    base_url: str,
+    service_url: str,
+    legend_graphic: bool,
+) -> str | None:
+    announced = _announced_legend_url(layer, capabilities_url, base_url)
+    if announced is not None:
+        return announced
+    if not legend_graphic:
+        return None
+    query = urlencode(
+        {
+            "SERVICE": "WMS",
+            "VERSION": "1.1.1",
+            "REQUEST": "GetLegendGraphic",
+            "FORMAT": "image/png",
+            "LAYER": name,
+        }
+    )
+    candidate = f"{service_url}?{query}"
+    return _usable_legend_url(base_url, candidate, capabilities_url)
+
+
+def _announced_legend_url(
+    layer: ElementTree.Element,
+    capabilities_url: str,
+    base_url: str,
+) -> str | None:
+    for style in _children(layer, "Style"):
+        legend = _child(style, "LegendURL")
+        if legend is None:
+            continue
+        href = _online_href(legend)
+        if href is None:
+            continue
+        usable = _usable_legend_url(base_url, href, capabilities_url)
+        if usable is not None:
+            return usable
+    return None
+
+
+def _usable_legend_url(base_url: str, href: str, current_url: str) -> str | None:
+    authorized = authorize_announced_url(base_url, href, current_url)
+    if authorized is None or len(authorized) > _MAX_LEGEND_URL:
+        return None
+    parts = urlsplit(authorized)
+    query = {key.upper(): value for key, value in parse_qsl(parts.query, keep_blank_values=True)}
+    request = query.get("REQUEST", "")
+    if request and request.upper() != "GETLEGENDGRAPHIC":
+        return None
+    return authorized
+
+
+def _online_href(element: ElementTree.Element | None) -> str | None:
+    if element is None:
+        return None
+    for child in element.iter():
+        if child.tag.rsplit("}", 1)[-1] != "OnlineResource":
+            continue
+        href = child.attrib.get(_XLINK_HREF) or child.attrib.get("href")
+        if href and href.strip():
+            return href.strip()
+    return None
+
+
+def _layer_extent(
+    layer: ElementTree.Element,
+) -> tuple[tuple[float, float, float, float], str] | None:
+    geographic = _geographic_extent(layer)
+    if geographic is not None:
+        return geographic, "EPSG:4326"
+    for box in _children(layer, "BoundingBox"):
+        parsed = _bounding_box(box)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _geographic_extent(layer: ElementTree.Element) -> tuple[float, float, float, float] | None:
+    latlon = _child(layer, "LatLonBoundingBox")
+    if latlon is not None:
+        parsed = _box_values(latlon)
+        if parsed is not None and _valid_geographic(*parsed):
+            return parsed
+    exo = _child(layer, "EX_GeographicBoundingBox")
+    if exo is None:
+        return None
+    west = _float_text(_child(exo, "westBoundLongitude"))
+    east = _float_text(_child(exo, "eastBoundLongitude"))
+    south = _float_text(_child(exo, "southBoundLatitude"))
+    north = _float_text(_child(exo, "northBoundLatitude"))
+    if west is None or east is None or south is None or north is None:
+        return None
+    parsed = (west, south, east, north)
+    return parsed if _valid_geographic(*parsed) else None
+
+
+def _bounding_box(
+    box: ElementTree.Element,
+) -> tuple[tuple[float, float, float, float], str] | None:
+    parsed = _box_values(box)
+    crs = (box.attrib.get("SRS") or box.attrib.get("CRS") or "").strip()
+    if parsed is None or crs == "":
+        return None
+    normalized = crs.upper()
+    if normalized in _GEOGRAPHIC_CRS:
+        if not _valid_geographic(*parsed):
+            return None
+        return parsed, "EPSG:4326" if normalized != "CRS:84" else "CRS:84"
+    if normalized in _MERCATOR_CRS:
+        if not _valid_mercator(*parsed):
+            return None
+        return parsed, "EPSG:3857" if normalized != "EPSG:900913" else "EPSG:900913"
+    return parsed, crs
+
+
+def _box_values(element: ElementTree.Element) -> tuple[float, float, float, float] | None:
+    minx = _float_attr(element, "minx")
+    miny = _float_attr(element, "miny")
+    maxx = _float_attr(element, "maxx")
+    maxy = _float_attr(element, "maxy")
+    if minx is None or miny is None or maxx is None or maxy is None:
+        return None
+    if minx > maxx or miny > maxy:
+        return None
+    return (minx, miny, maxx, maxy)
+
+
+def _valid_geographic(west: float, south: float, east: float, north: float) -> bool:
+    if not all(math.isfinite(value) for value in (west, south, east, north)):
+        return False
+    if west < -180 or east > 180 or south < -90 or north > 90:
+        return False
+    return west <= east and south <= north
+
+
+def _valid_mercator(minx: float, miny: float, maxx: float, maxy: float) -> bool:
+    if not all(math.isfinite(value) for value in (minx, miny, maxx, maxy)):
+        return False
+    if min(minx, maxx) < -_MERCATOR_LIMIT or max(minx, maxx) > _MERCATOR_LIMIT:
+        return False
+    return min(miny, maxy) >= -_MERCATOR_LIMIT and max(miny, maxy) <= _MERCATOR_LIMIT
+
+
+def _float_attr(element: ElementTree.Element, name: str) -> float | None:
+    raw = element.attrib.get(name)
+    return _as_float(raw)
+
+
+def _float_text(element: ElementTree.Element | None) -> float | None:
+    if element is None:
+        return None
+    return _as_float(element.text)
+
+
+def _as_float(value: str | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        number = float(value.strip())
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _direct_crs(layer: ElementTree.Element) -> set[str]:

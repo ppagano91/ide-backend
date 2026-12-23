@@ -281,6 +281,7 @@ class PublicationService:
                 found, status = read_wms_offers(
                     self._client,
                     wms_capabilities_url(base_url, publication.workspace_name),
+                    base_url,
                 )
                 if found is None:
                     offers[key] = status or TEMPORARY_ERROR
@@ -313,6 +314,9 @@ class PublicationService:
                     crs_supported=offer.crs_supported,
                     queryable=offer.queryable and INFO_FORMAT_JSON in workspace_offers.info_formats,
                     info_formats=info_formats,
+                    legend_url=offer.legend_url,
+                    extent=list(offer.extent) if offer.extent is not None else None,
+                    extent_crs=offer.extent_crs,
                 )
             )
         if (

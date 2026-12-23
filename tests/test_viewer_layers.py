@@ -84,6 +84,12 @@ def test_anonymous_catalog_returns_public_wms_layer(api) -> None:
                 "crs_supported": True,
                 "queryable": True,
                 "info_formats": ["application/json"],
+                "legend_url": (
+                    "http://203.0.113.20:8080/geoserver/ide/wms?request=GetLegendGraphic"
+                    "&version=1.1.1&format=image%2Fpng&layer=manzanas_caba"
+                ),
+                "extent": [-58.53, -34.71, -58.33, -34.52],
+                "extent_crs": "EPSG:4326",
             }
         ]
     }
@@ -218,6 +224,75 @@ def test_queryable_flag_and_info_formats_come_from_capabilities(api) -> None:
     assert plain.json()["items"][0]["info_formats"] == ["text/plain"]
     assert GEO_SECRET not in plain.text
     assert STORE_SECRET not in plain.text
+
+
+def test_legend_and_extent_come_from_capabilities(api) -> None:
+    client, repository, publisher, _geometry = api
+    _announce(publisher)
+    _publication(repository)
+    response = client.get("/api/v1/viewer/layers")
+    assert response.status_code == 200
+    item = response.json()["items"][0]
+    assert item["legend_url"].startswith("http://203.0.113.20:8080/geoserver/ide/wms?")
+    assert "GetLegendGraphic" in item["legend_url"]
+    assert item["extent"] == [-58.53, -34.71, -58.33, -34.52]
+    assert item["extent_crs"] == "EPSG:4326"
+    assert GEO_SECRET not in response.text
+    assert STORE_SECRET not in response.text
+
+
+def test_layer_without_legend_or_extent_is_listed(api) -> None:
+    client, repository, publisher, _geometry = api
+    publisher.wms_legend = False
+    publisher.wms_legend_graphic = False
+    publisher.wms_extent = False
+    _announce(publisher)
+    _publication(repository)
+    response = client.get("/api/v1/viewer/layers")
+    assert response.status_code == 200
+    item = response.json()["items"][0]
+    assert item["legend_url"] is None
+    assert item["extent"] is None
+    assert item["extent_crs"] is None
+
+
+def test_foreign_legend_url_is_rejected(api) -> None:
+    client, repository, publisher, _geometry = api
+    publisher.wms_legend_href = "http://evil.example/legend.png"
+    publisher.wms_legend_graphic = False
+    _announce(publisher)
+    _publication(repository)
+    response = client.get("/api/v1/viewer/layers")
+    assert response.status_code == 200
+    assert response.json()["items"][0]["legend_url"] is None
+
+
+def test_legend_graphic_is_built_when_capabilities_advertise_it(api) -> None:
+    client, repository, publisher, _geometry = api
+    publisher.wms_legend = False
+    publisher.wms_legend_graphic = True
+    _announce(publisher)
+    _publication(repository)
+    response = client.get("/api/v1/viewer/layers")
+    assert response.status_code == 200
+    legend = response.json()["items"][0]["legend_url"]
+    assert legend is not None
+    assert "REQUEST=GetLegendGraphic" in legend
+    assert "LAYER=manzanas_caba" in legend
+    assert legend.startswith("http://203.0.113.20:8080/geoserver/ide/wms?")
+
+
+def test_mercator_extent_keeps_its_crs(api) -> None:
+    client, repository, publisher, _geometry = api
+    publisher.wms_latlon = False
+    publisher.wms_extent_crs = "EPSG:3857"
+    _announce(publisher)
+    _publication(repository)
+    response = client.get("/api/v1/viewer/layers")
+    assert response.status_code == 200
+    item = response.json()["items"][0]
+    assert item["extent"] == [-6515000.0, -4118000.0, -6493000.0, -4092000.0]
+    assert item["extent_crs"] == "EPSG:3857"
 
 
 def test_empty_catalog_does_not_require_geoserver(api) -> None:
