@@ -82,6 +82,8 @@ def test_anonymous_catalog_returns_public_wms_layer(api) -> None:
                 "wms_url": "http://203.0.113.20:8080/geoserver/ide/wms",
                 "crs": "EPSG:3857",
                 "crs_supported": True,
+                "queryable": True,
+                "info_formats": ["application/json"],
             }
         ]
     }
@@ -196,6 +198,26 @@ def test_layer_without_viewer_crs_is_listed_as_unsupported(api) -> None:
     assert response.status_code == 200
     assert response.json()["items"][0]["crs_supported"] is False
     assert response.json()["items"][0]["crs"] == "EPSG:3857"
+
+
+def test_queryable_flag_and_info_formats_come_from_capabilities(api) -> None:
+    client, repository, publisher, _geometry = api
+    _announce(publisher)
+    _publication(repository)
+    publisher.wms_queryable = False
+    clear_wms_catalog_cache()
+    blocked = client.get("/api/v1/viewer/layers")
+    assert blocked.status_code == 200
+    assert blocked.json()["items"][0]["queryable"] is False
+    publisher.wms_queryable = True
+    publisher.wms_info_formats = ["text/plain"]
+    clear_wms_catalog_cache()
+    plain = client.get("/api/v1/viewer/layers")
+    assert plain.status_code == 200
+    assert plain.json()["items"][0]["queryable"] is False
+    assert plain.json()["items"][0]["info_formats"] == ["text/plain"]
+    assert GEO_SECRET not in plain.text
+    assert STORE_SECRET not in plain.text
 
 
 def test_empty_catalog_does_not_require_geoserver(api) -> None:

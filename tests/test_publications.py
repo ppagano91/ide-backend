@@ -220,6 +220,8 @@ class FakePublisher:
         self.public_bodies: dict[str, str] = {}
         self.foreign_link = False
         self.wms_srs = {"EPSG:3857"}
+        self.wms_queryable = True
+        self.wms_info_formats = ["application/json"]
         self.public_calls = 0
 
     def probe(self, base_url: str, username: str, password: str) -> GeoserverProbe:
@@ -332,9 +334,17 @@ class FakePublisher:
             )
         if "/wms?" in url or "/wfs?" in url:
             crs = "".join(f"<SRS>{code}</SRS>" for code in sorted(self.wms_srs))
-            names = "".join(f"<Layer><Name>{name}</Name></Layer>" for _, _, name in self.layers)
+            queryable = "1" if self.wms_queryable else "0"
+            names = "".join(
+                f'<Layer queryable="{queryable}"><Name>{name}</Name></Layer>'
+                for _, _, name in self.layers
+            )
+            formats = "".join(f"<Format>{item}</Format>" for item in self.wms_info_formats)
             body = (
-                f"<Capabilities><Capability><Layer>{crs}{names}</Layer></Capability></Capabilities>"
+                "<Capabilities><Capability>"
+                f"<Request><GetFeatureInfo>{formats}</GetFeatureInfo></Request>"
+                f"<Layer>{crs}{names}</Layer>"
+                "</Capability></Capabilities>"
             )
             return PublicDocument(200, "application/xml", body)
         if "/gwc/service/wmts" in url:

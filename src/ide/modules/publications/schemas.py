@@ -196,6 +196,8 @@ class ViewerLayerResponse(BaseModel):
     wms_url: str
     crs: str
     crs_supported: bool
+    queryable: bool
+    info_formats: list[str]
 
 
 class ViewerLayerPage(BaseModel):

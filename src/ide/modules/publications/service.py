@@ -31,9 +31,11 @@ from ide.modules.publications.names import (
 )
 from ide.modules.publications.ogc import (
     AVAILABLE,
+    INFO_FORMAT_JSON,
     TEMPORARY_ERROR,
     UNAVAILABLE,
     VIEWER_CRS,
+    WmsCatalog,
     discover_services,
     read_wms_offers,
     wms_capabilities_url,
@@ -260,7 +262,7 @@ class PublicationService:
         VALID alone does not include a layer.
         """
         candidates = self._repository.list_viewer_candidates()
-        offers: dict[tuple[str, str], dict[str, bool] | str] = {}
+        offers: dict[tuple[str, str], WmsCatalog | str] = {}
         items: list[ViewerLayerResponse] = []
         temporary_failures = 0
         checked_workspaces = 0
@@ -290,12 +292,13 @@ class PublicationService:
             if isinstance(workspace_offers, str):
                 continue
             qualified = f"{publication.workspace_name}:{publication.layer_name}"
-            supported = workspace_offers.get(qualified)
-            if supported is None:
-                supported = workspace_offers.get(publication.layer_name)
-            if supported is None:
+            offer = workspace_offers.layers.get(qualified)
+            if offer is None:
+                offer = workspace_offers.layers.get(publication.layer_name)
+            if offer is None:
                 continue
             description = dataset.description.strip() if dataset.description else None
+            info_formats = list(workspace_offers.info_formats)
             items.append(
                 ViewerLayerResponse(
                     id=publication.id,
@@ -307,7 +310,9 @@ class PublicationService:
                     qualified_name=qualified,
                     wms_url=wms_service_url(base_url, publication.workspace_name),
                     crs=VIEWER_CRS,
-                    crs_supported=supported,
+                    crs_supported=offer.crs_supported,
+                    queryable=offer.queryable and INFO_FORMAT_JSON in workspace_offers.info_formats,
+                    info_formats=info_formats,
                 )
             )
         if (

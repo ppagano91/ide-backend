@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree
 
@@ -48,8 +49,27 @@ def discover_instance_access(client: GeoserverClient, base_url: str) -> dict[str
 
 
 VIEWER_CRS = "EPSG:3857"
+INFO_FORMAT_JSON = "application/json"
 _WMS_CACHE_SECONDS = 30.0
-_wms_cache: dict[str, tuple[float, dict[str, bool] | str]] = {}
+
+
+@dataclass(frozen=True, slots=True)
+class WmsLayerOffer:
+    """One announced WMS layer and the public query flags inherited from capabilities."""
+
+    crs_supported: bool
+    queryable: bool
+
+
+@dataclass(frozen=True, slots=True)
+class WmsCatalog:
+    """Public WMS capabilities reused by the viewer catalog."""
+
+    layers: dict[str, WmsLayerOffer]
+    info_formats: tuple[str, ...]
+
+
+_wms_cache: dict[str, tuple[float, WmsCatalog | str]] = {}
 
 
 def clear_wms_catalog_cache() -> None:
@@ -70,8 +90,8 @@ def wms_service_url(base_url: str, workspace: str) -> str:
 def read_wms_offers(
     client: GeoserverClient,
     capabilities_url: str,
-) -> tuple[dict[str, bool] | None, str | None]:
-    """Return announced layers and whether each one inherits EPSG:3857.
+) -> tuple[WmsCatalog | None, str | None]:
+    """Return announced layers, query flags, and GetFeatureInfo formats.
 
     The result is cached briefly so the public catalog does not poll GeoServer
     on every viewer load. Administrative credentials are not used.
@@ -485,33 +505,58 @@ def _read(
     return document, None
 
 
-def _wms_offers(text: str) -> dict[str, bool] | None:
+def _wms_offers(text: str) -> WmsCatalog | None:
     try:
         root = ElementTree.fromstring(text)
     except ElementTree.ParseError:
         return None
     if "Capabilities" not in root.tag.rsplit("}", 1)[-1]:
         return None
-    offers: dict[str, bool] = {}
+    offers: dict[str, WmsLayerOffer] = {}
     capability = _child(root, "Capability")
     start = capability if capability is not None else root
     for layer in _children(start, "Layer"):
-        _collect_wms_offers(layer, set(), offers)
-    return offers
+        _collect_wms_offers(layer, set(), False, offers)
+    return WmsCatalog(layers=offers, info_formats=_info_formats(capability))
 
 
 def _collect_wms_offers(
     layer: ElementTree.Element,
     inherited: set[str],
-    offers: dict[str, bool],
+    inherited_queryable: bool,
+    offers: dict[str, WmsLayerOffer],
 ) -> None:
     crs = set(inherited)
     crs.update(_direct_crs(layer))
+    queryable = _queryable(layer, inherited_queryable)
     name = _child_text(layer, "Name")
     if name:
-        offers[name] = VIEWER_CRS in crs
+        offers[name] = WmsLayerOffer(crs_supported=VIEWER_CRS in crs, queryable=queryable)
     for child in _children(layer, "Layer"):
-        _collect_wms_offers(child, crs, offers)
+        _collect_wms_offers(child, crs, queryable, offers)
+
+
+def _queryable(layer: ElementTree.Element, inherited: bool) -> bool:
+    raw = layer.attrib.get("queryable")
+    if raw is None:
+        return inherited
+    return raw.strip() in {"1", "true", "True"}
+
+
+def _info_formats(capability: ElementTree.Element | None) -> tuple[str, ...]:
+    if capability is None:
+        return ()
+    request = _child(capability, "Request")
+    if request is None:
+        return ()
+    feature_info = _child(request, "GetFeatureInfo")
+    if feature_info is None:
+        return ()
+    formats: list[str] = []
+    for child in _children(feature_info, "Format"):
+        if child.text and child.text.strip():
+            formats.append(child.text.strip())
+    return tuple(formats)
 
 
 def _direct_crs(layer: ElementTree.Element) -> set[str]:
